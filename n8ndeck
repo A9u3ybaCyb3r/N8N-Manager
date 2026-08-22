@@ -1,0 +1,1543 @@
+#!/usr/bin/env bash
+# ─────────────────────────────────────────────────────────────────
+# n8ndeck — interactive control panel for n8n + a Kali tooling
+# container, with a whiptail TUI, Docker/Podman engine support, and
+# HTTPS via a real domain (Let's Encrypt) or a local hostname/FQDN
+# (self-signed). Successor to n8nctl — see docs/usage.md.
+#
+# LAYOUT (flat, single folder — everything lives next to this script):
+#   n8ndeck              (this file)
+#   n8ndeck.env           auto-created/updated — engine/https/etc settings
+#   n8n-data/             n8n's persistent state (unchanged from n8nctl)
+#   backups/              timestamped tar.gz snapshots of n8n-data/
+#   kali/                 Dockerfile + scripts for the Kali tooling image
+#   kali-workdir/         persistent scratch/output space for Kali tools
+#   caddy/                Caddyfile + certs + state for the HTTPS proxy
+#   docs/                 usage, HTTPS setup, extending Kali, troubleshooting
+#
+# Usage: ./n8ndeck <command> [options]      (or run with no args for the TUI)
+# Run './n8ndeck help' any time for the full command/flag reference.
+# Any unknown command, unknown flag, or missing flag value prints the
+# same help text automatically — you never have to go looking for it.
+# ─────────────────────────────────────────────────────────────────
+
+set -euo pipefail
+
+# ── Resolve script's own directory (portable — unchanged from n8nctl) ──
+SCRIPT_PATH="$0"
+case "$SCRIPT_PATH" in
+  */*) : ;;
+  *)   SCRIPT_PATH="$(command -v -- "$SCRIPT_PATH")" ;;
+esac
+SCRIPT_PATH="$(readlink -f -- "$SCRIPT_PATH")"
+case "$SCRIPT_PATH" in
+  /*) : ;;
+  *)  SCRIPT_PATH="$(pwd)/$SCRIPT_PATH" ;;
+esac
+PROJECT_DIR="$(cd "$(dirname "$SCRIPT_PATH")" && pwd)"
+SCRIPT_NAME="./n8ndeck"
+
+# ── Defaults — env vars / n8ndeck.env still work as fallbacks ─────
+N8N_NAME="${N8N_NAME:-n8n}"
+N8N_IMAGE_BASE="docker.n8n.io/n8nio/n8n"
+N8N_IMAGE_TAG="${N8N_IMAGE_TAG:-latest}"
+N8N_DATA="$PROJECT_DIR/n8n-data"
+BACKUP_DIR="$PROJECT_DIR/backups"
+ENV_FILE="$PROJECT_DIR/n8ndeck.env"
+N8N_TZ="${N8N_TZ:-America/Puerto_Rico}"
+N8N_BIND="${N8N_BIND:-127.0.0.1}"
+# Flipped default vs n8nctl: n8nctl defaulted this to "true" because it
+# had no Kali container and host access was the only option. Now that a
+# Kali container exists, host access is opt-in — n8n reaches Kali by
+# default instead of the host machine. An existing container's actual
+# setting is always preserved by detect_current_config(); this default
+# only applies to brand-new containers. See docs/usage.md.
+HOST_ACCESS="${HOST_ACCESS:-false}"
+
+KALI_NAME="${KALI_NAME:-kali}"
+KALI_IMAGE="n8ndeck/kali:latest"
+KALI_DOCKERFILE_DIR="$PROJECT_DIR/kali"
+KALI_WORKDIR="$PROJECT_DIR/kali-workdir"
+KALI_HOST_ACCESS="${KALI_HOST_ACCESS:-false}"
+
+NETWORK_NAME="n8ndeck-net"
+
+CADDY_NAME="${CADDY_NAME:-caddy}"
+CADDY_IMAGE="docker.io/library/caddy:2"
+CADDY_DIR="$PROJECT_DIR/caddy"
+CADDY_CERTS="$CADDY_DIR/certs"
+CADDY_DATA="$CADDY_DIR/data"
+CADDY_CONFIG="$CADDY_DIR/config"
+CADDYFILE="$CADDY_DIR/Caddyfile"
+
+HTTPS_MODE="${HTTPS_MODE:-off}"   # off | selfsigned | letsencrypt
+DOMAIN="${DOMAIN:-}"
+ACME_EMAIL="${ACME_EMAIL:-}"
+LOCAL_FQDN="${LOCAL_FQDN:-}"
+
+ENGINE="${ENGINE:-}"              # docker | podman, persisted once chosen
+ASSUME_YES="${ASSUME_YES:-false}"
+HOST_ACCESS_SET="false"           # true only when --host-access/--no-host-access was passed this run
+
+# ── Optional local config file, kept in the same folder ───────────
+if [ -f "$ENV_FILE" ]; then
+  # shellcheck disable=SC1090
+  source "$ENV_FILE"
+fi
+
+# ── Colors ──────────────────────────────────────────────────────
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
+  BOLD=$'\033[1m'; DIM=$'\033[2m'
+  GREEN=$'\033[0;32m'; YELLOW=$'\033[1;33m'; RED=$'\033[0;31m'
+  BLUE=$'\033[0;34m'; CYAN=$'\033[0;36m'; MAGENTA=$'\033[0;35m'
+  NC=$'\033[0m'
+else
+  BOLD=''; DIM=''; GREEN=''; YELLOW=''; RED=''; BLUE=''; CYAN=''; MAGENTA=''; NC=''
+fi
+info()  { echo -e "${GREEN}[+]${NC} $1"; }
+warn()  { echo -e "${YELLOW}[!]${NC} $1"; }
+error() { echo -e "${RED}[x]${NC} $1"; }
+note()  { echo -e "${BLUE}[*]${NC} $1"; }
+
+# ── Help — always the same text, shown on request AND on any mistake ──
+cmd_help() {
+  cat << EOF
+${BOLD}${CYAN}n8ndeck${NC} — control panel for n8n + a Kali tooling container
+
+${BOLD}${CYAN}FOLDER LAYOUT${NC} (flat — everything lives beside this script)
+  $PROJECT_DIR/
+    n8ndeck           this script
+    n8ndeck.env        auto-created/updated settings (engine, https, etc.)
+    n8n-data/         n8n's persistent state
+    backups/          timestamped snapshots of n8n-data/
+    kali/             Kali image Dockerfile + scripts
+    kali-workdir/     persistent scratch/output for Kali tools
+    caddy/            HTTPS reverse-proxy config + state
+    docs/             usage, HTTPS setup, extending Kali, troubleshooting
+
+${BOLD}${CYAN}USAGE${NC}
+  ./n8ndeck                       Launch the interactive menu (needs a TTY)
+  ./n8ndeck <command> [options]   Run one command directly (scriptable)
+
+${BOLD}${CYAN}COMMANDS — n8n${NC}
+  start          Create/start n8n
+  stop           Stop n8n (container preserved)
+  restart        Stop then start
+  update         Pull latest (or --image-tag) and recreate, only if it changed
+  status         Show status of n8n, kali, and caddy (whichever exist)
+  config         Show effective settings without starting anything
+  logs [target]  Follow logs — target is n8n (default), kali, or caddy
+  shell          Open a shell inside the running n8n container
+  backup         Snapshot n8n-data/ (and kali-workdir/ if non-empty) into backups/
+  restore        Restore n8n-data/ from a backup file (overwrites current data)
+  remove         Stop and remove the n8n container (add --data to also wipe data)
+
+${BOLD}${CYAN}COMMANDS — Kali tooling container${NC}
+  kali-build     Build/rebuild the Kali image
+  kali-start     Create/start the Kali container (builds the image if needed)
+  kali-stop      Stop Kali (container preserved)
+  kali-restart   Stop then start
+  kali-shell     Open a bash shell inside Kali
+  kali-logs      Follow Kali's logs (same as: logs kali)
+  kali-remove    Remove the Kali container (kali-workdir/ data is kept)
+
+${BOLD}${CYAN}COMMANDS — HTTPS / updates / engine${NC}
+  https <mode>          off | selfsigned | letsencrypt — see options below
+  update-kali            Rebuild the Kali image, recreate only if it changed
+  update-caddy            Pull the caddy image, recreate only if it changed
+  update-all              Run update, update-kali, and update-caddy
+  engine <docker|podman>  Switch the active container engine
+  install-docker          Install Docker via apt
+  install-podman          Install Podman via apt (rootless-ready)
+
+${BOLD}${CYAN}OTHER${NC}
+  menu           Launch the interactive whiptail menu explicitly
+  help           Show this message
+
+${BOLD}${CYAN}OPTIONS${NC} (start / restart / update)
+  -l, --lan               Bind to 0.0.0.0 for LAN access (ignored in https mode)
+  -b, --bind <ip>         Bind to a specific address instead of 127.0.0.1
+      --localhost         Force localhost-only — the default
+  -n, --name <name>       Container name (default: n8n)
+      --host-access       Enable the host.docker.internal mapping (default: off)
+      --no-host-access    Disable it (same as the default)
+  -t, --tz <timezone>     Timezone, e.g. America/New_York
+  -i, --image-tag <tag>   n8n image tag (default: latest)
+      --engine <docker|podman>  Use this engine (persisted for next time)
+
+${BOLD}${CYAN}OPTIONS${NC} (kali-start / kali-restart)
+      --kali-host-access     Let Kali reach the real host machine (default: off)
+      --no-kali-host-access  Disable it (same as the default)
+
+${BOLD}${CYAN}OPTIONS${NC} (https)
+  ./n8ndeck https off
+  ./n8ndeck https selfsigned [--local-fqdn <name>]     (default: this machine's hostname)
+  ./n8ndeck https letsencrypt --domain <domain> --email <you@example.com>
+
+${BOLD}${CYAN}OPTIONS${NC} (stop / status / config / shell / backup / kali-* / update-*)
+  -n, --name <name>       Target a container name other than the default
+
+${BOLD}${CYAN}OPTIONS${NC} (remove)
+  -n, --name <name>       Target a container name other than the default
+      --data              Also delete the n8n-data/ folder (irreversible)
+
+${BOLD}${CYAN}OPTIONS${NC} (restore)
+      --file <path>       Backup file to restore (required)
+
+${BOLD}${CYAN}OPTIONS${NC} (any command)
+  -h, --help              Show this message
+
+${BOLD}${CYAN}ENVIRONMENT${NC}
+  NO_COLOR                Set (to any value) to disable all colored output
+
+${BOLD}${CYAN}EXAMPLES${NC}
+  ./n8ndeck                                     # interactive menu
+  ./n8ndeck start                               # localhost only, all defaults
+  ./n8ndeck start --host-access                 # also let n8n reach the host
+  ./n8ndeck kali-start                          # bring up the Kali container
+  ./n8ndeck https selfsigned                    # HTTPS on this machine's hostname
+  ./n8ndeck https letsencrypt --domain n8n.example.com --email me@example.com
+  ./n8ndeck update-all                          # check/apply updates everywhere
+  ./n8ndeck backup
+  ./n8ndeck restore --file backups/n8n-data_2026-08-21_1200.tar.gz
+  ./n8ndeck logs kali
+  ./n8ndeck engine podman
+  NO_COLOR=1 ./n8ndeck status                   # disable colors, e.g. for logging
+
+${BOLD}${CYAN}VERIFY${NC}
+  docker exec n8n cat /etc/hosts | grep host.docker.internal   # host access
+  docker exec n8n getent hosts kali                            # kali reachable
+  docker exec kali getent hosts n8n                             # and vice versa
+
+EOF
+}
+
+# Every bad command, bad flag, or missing flag value goes through this —
+# prints the specific problem, then ALWAYS the full help+examples above,
+# then exits non-zero. Never a bare "not found" with no guidance.
+fail() {
+  error "$1"
+  echo ""
+  cmd_help
+  exit 1
+}
+
+# ── Container engine abstraction (Docker or Podman) ────────────────
+detect_engines() {
+  DOCKER_PRESENT="false"; PODMAN_PRESENT="false"
+  command -v docker >/dev/null 2>&1 && DOCKER_PRESENT="true" || true
+  command -v podman >/dev/null 2>&1 && PODMAN_PRESENT="true" || true
+}
+
+install_docker() {
+  info "Installing Docker (docker.io, docker-cli, docker-buildx via apt)"
+  sudo apt-get update
+  sudo apt-get install -y docker.io docker-cli docker-buildx
+  sudo systemctl enable --now docker
+  if ! groups "$USER" | grep -qw docker; then
+    sudo usermod -aG docker "$USER"
+    warn "Added $USER to the docker group — log out/in (or run 'newgrp docker') for this to apply without sudo"
+  fi
+  info "Docker installed"
+  detect_engines
+}
+
+install_podman() {
+  info "Installing Podman"
+  sudo apt-get update
+  sudo apt-get install -y podman
+  if ! grep -q "^${USER}:" /etc/subuid 2>/dev/null; then
+    info "Setting up a rootless UID/GID range for $USER (one-time)"
+    sudo usermod --add-subuids 200000-265535 --add-subgids 200000-265535 "$USER"
+    warn "Log out/in for the new subuid/subgid range to take effect before using Podman rootless"
+  fi
+  info "Podman installed (rootless-ready)"
+  detect_engines
+}
+
+install_engine_flow() {
+  echo ""
+  warn "No container engine (Docker or Podman) was found on this system."
+  echo -e "${BOLD}${CYAN}Choose one:${NC}"
+  echo "  1) Docker — mature, widely used, runs as a root daemon"
+  echo "  2) Podman — rootless/daemonless, smaller attack surface, drop-in CLI-compatible"
+  local pick
+  read -r -p "  Enter 1 or 2: " pick
+  case "$pick" in
+    1) install_docker; ENGINE="docker" ;;
+    2) install_podman; ENGINE="podman" ;;
+    *) fail "Invalid choice '$pick' — expected 1 or 2" ;;
+  esac
+  persist_env_var ENGINE "$ENGINE"
+}
+
+# Reuses a persisted $ENGINE choice when it's still valid; otherwise
+# prefers Docker if present, then Podman, then triggers install.
+choose_engine() {
+  detect_engines
+  if [ -n "$ENGINE" ]; then
+    local still_valid="false"
+    if [ "$ENGINE" = "docker" ] && [ "$DOCKER_PRESENT" = "true" ]; then still_valid="true"; fi
+    if [ "$ENGINE" = "podman" ] && [ "$PODMAN_PRESENT" = "true" ]; then still_valid="true"; fi
+    if [ "$still_valid" = "true" ]; then
+      return 0
+    fi
+    warn "Previously configured engine '$ENGINE' is no longer available — re-detecting"
+    ENGINE=""
+  fi
+  if [ "$DOCKER_PRESENT" = "true" ]; then
+    ENGINE="docker"
+  elif [ "$PODMAN_PRESENT" = "true" ]; then
+    ENGINE="podman"
+  else
+    install_engine_flow
+    return 0
+  fi
+  persist_env_var ENGINE "$ENGINE"
+}
+
+cmd_engine_switch() {
+  local target="$1"
+  detect_engines
+  case "$target" in
+    docker) [ "$DOCKER_PRESENT" = "true" ] || fail "Docker isn't installed. Run: $SCRIPT_NAME install-docker" ;;
+    podman) [ "$PODMAN_PRESENT" = "true" ] || fail "Podman isn't installed. Run: $SCRIPT_NAME install-podman" ;;
+    *) fail "Unknown engine '$target'. Use: docker or podman" ;;
+  esac
+  ENGINE="$target"
+  persist_env_var ENGINE "$ENGINE"
+  info "Active engine switched to $ENGINE"
+}
+
+# Thin dispatcher — every container operation in this script goes
+# through one of these, so nothing else branches on docker vs podman.
+eng()                    { "$ENGINE" "$@"; }
+engine_run()              { eng run "$@"; }
+engine_build()            { eng build "$@"; }
+engine_exec()             { eng exec "$@"; }
+engine_logs()             { eng logs "$@"; }
+engine_ps()               { eng ps "$@"; }
+engine_stop()             { eng stop "$@"; }
+engine_start()            { eng start "$@"; }
+engine_rm()               { eng rm "$@"; }
+engine_pull()             { eng pull "$@"; }
+engine_inspect()          { eng inspect "$@"; }
+engine_network_create()   { eng network create "$@"; }
+
+# `docker inspect NAME` (and `podman inspect NAME`) resolve containers,
+# images, AND networks through one generic lookup — using this instead
+# of `network ls --format '{{.Names}}'`-style listing sidesteps the
+# .Name-vs-.Names Go-template field mismatch entirely, for both engines.
+object_exists()     { engine_inspect --format '{{.Id}}' "$1" >/dev/null 2>&1; }
+container_exists()  { object_exists "$1"; }
+network_exists()    { object_exists "$1"; }
+image_exists()      { object_exists "$1"; }
+container_running() { [ "$(engine_inspect --format '{{.State.Running}}' "$1" 2>/dev/null || echo '')" = "true" ]; }
+
+ensure_network() {
+  if ! network_exists "$NETWORK_NAME"; then
+    info "Creating network: $NETWORK_NAME"
+    engine_network_create "$NETWORK_NAME" >/dev/null
+  fi
+}
+
+ensure_dirs() {
+  mkdir -p "$N8N_DATA" "$BACKUP_DIR" "$KALI_WORKDIR" "$CADDY_CERTS" "$CADDY_DATA" "$CADDY_CONFIG"
+}
+full_image() { echo "${N8N_IMAGE_BASE}:${N8N_IMAGE_TAG}"; }
+
+# Rootless Podman remaps UIDs via subuid/subgid — a plain `sudo chown`
+# would set ownership in the host's real UID space, which the rootless
+# container's user namespace doesn't see the same way. `podman unshare`
+# runs the chown inside that same namespace instead.
+# Skips the chown entirely when ownership already matches — avoids an
+# unnecessary interactive sudo password prompt on every recreate (which
+# now happens more often than in n8nctl thanks to update/https/kali
+# triggering recreates), and lets this run unattended when it's a no-op.
+fix_data_ownership() {
+  local dir="$1"
+  local current_uid
+  current_uid="$(stat -c '%u' "$dir" 2>/dev/null || echo '')"
+  if [ "$current_uid" = "1000" ]; then
+    return 0
+  fi
+  case "$ENGINE" in
+    docker) sudo chown -R 1000:1000 "$dir" ;;
+    podman) podman unshare chown -R 1000:1000 "$dir" ;;
+  esac
+}
+
+# Idempotent upsert into n8ndeck.env via atomic mktemp+mv on the same
+# filesystem, so a switch (engine, https mode, etc.) is never lost.
+persist_env_var() {
+  local key="$1" val="$2" tmp
+  tmp="$(mktemp "$PROJECT_DIR/.n8ndeck.env.XXXXXX")"
+  touch "$ENV_FILE"
+  grep -v "^${key}=" "$ENV_FILE" > "$tmp" 2>/dev/null || true
+  printf '%s="%s"\n' "$key" "$val" >> "$tmp"
+  mv "$tmp" "$ENV_FILE"
+}
+
+# ── Read back an existing n8n container's actual runtime config ───
+detect_current_config() {
+  choose_engine
+  if ! container_exists "$N8N_NAME"; then
+    return 0
+  fi
+  local bind extra_hosts tz image
+
+  bind="$(engine_inspect "$N8N_NAME" \
+    --format '{{range $p, $conf := .HostConfig.PortBindings}}{{range $conf}}{{.HostIp}}{{end}}{{end}}' \
+    2>/dev/null || echo '')"
+  [ -n "$bind" ] && N8N_BIND="$bind"
+
+  extra_hosts="$(engine_inspect "$N8N_NAME" --format '{{json .HostConfig.ExtraHosts}}' 2>/dev/null || echo '')"
+  case "$extra_hosts" in
+    *host.docker.internal:host-gateway*) HOST_ACCESS="true" ;;
+    *) HOST_ACCESS="false" ;;
+  esac
+
+  tz="$(engine_inspect "$N8N_NAME" --format '{{range .Config.Env}}{{println .}}{{end}}' 2>/dev/null \
+    | grep '^GENERIC_TIMEZONE=' | cut -d= -f2- || echo '')"
+  [ -n "$tz" ] && N8N_TZ="$tz"
+
+  image="$(engine_inspect "$N8N_NAME" --format '{{.Config.Image}}' 2>/dev/null || echo '')"
+  case "$image" in
+    */*:*) N8N_IMAGE_TAG="${image##*:}" ;;
+  esac
+}
+
+# ── Update-with-diff-check helpers ─────────────────────────────────
+# Compare image IDs (not tags — a tag is a mutable pointer) to decide
+# whether a container actually needs recreating. Always compared against
+# the RUNNING container's actual image, never just "did this pull change
+# anything" — a manual `docker pull` run outside this script (or a prior
+# rebuild) can leave the local image already ahead of the container
+# without the container itself ever having been recreated to match it.
+image_id_of()         { engine_inspect --format '{{.Id}}' "$1" 2>/dev/null || echo ''; }
+running_image_id_of() { engine_inspect --format '{{.Image}}' "$1" 2>/dev/null || echo ''; }
+
+# ── Flag parsing ───────────────────────────────────────────────
+# Each parse_*_flags function consumes the args for one command group,
+# validates required values, and fails through fail() (which always
+# prints the specific problem + full help) on anything unrecognized.
+
+# start / restart / update
+parse_start_flags() {
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -l|--lan) N8N_BIND="0.0.0.0"; shift ;;
+      -b|--bind)
+        [ -n "${2:-}" ] || fail "--bind requires an IP address, e.g. --bind 192.168.1.50"
+        N8N_BIND="$2"; shift 2 ;;
+      --localhost) N8N_BIND="127.0.0.1"; shift ;;
+      -n|--name)
+        [ -n "${2:-}" ] || fail "--name requires a value, e.g. --name n8n-test"
+        N8N_NAME="$2"; shift 2 ;;
+      --host-access) HOST_ACCESS="true"; HOST_ACCESS_SET="true"; shift ;;
+      --no-host-access) HOST_ACCESS="false"; HOST_ACCESS_SET="true"; shift ;;
+      -t|--tz)
+        [ -n "${2:-}" ] || fail "--tz requires a timezone, e.g. --tz America/New_York"
+        N8N_TZ="$2"; shift 2 ;;
+      -i|--image-tag)
+        [ -n "${2:-}" ] || fail "--image-tag requires a value, e.g. --image-tag 1.68.0"
+        N8N_IMAGE_TAG="$2"; shift 2 ;;
+      --engine)
+        [ -n "${2:-}" ] || fail "--engine requires a value: docker or podman"
+        ENGINE="$2"; shift 2 ;;
+      -h|--help) cmd_help; exit 0 ;;
+      *) fail "Unknown option for '$COMMAND': $1" ;;
+    esac
+  done
+}
+
+# stop / status / config / shell / backup / kali-* / update-* — just -n/--name
+parse_common_flags() {
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -n|--name)
+        [ -n "${2:-}" ] || fail "--name requires a value, e.g. --name n8n-test"
+        N8N_NAME="$2"; shift 2 ;;
+      -h|--help) cmd_help; exit 0 ;;
+      *) fail "Unknown option: $1" ;;
+    esac
+  done
+}
+
+# kali-start / kali-restart
+parse_kali_flags() {
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --kali-host-access) KALI_HOST_ACCESS="true"; shift ;;
+      --no-kali-host-access) KALI_HOST_ACCESS="false"; shift ;;
+      -h|--help) cmd_help; exit 0 ;;
+      *) fail "Unknown option for '$COMMAND': $1" ;;
+    esac
+  done
+}
+
+# remove
+parse_remove_flags() {
+  DELETE_DATA="false"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -n|--name)
+        [ -n "${2:-}" ] || fail "--name requires a value, e.g. --name n8n-test"
+        N8N_NAME="$2"; shift 2 ;;
+      --data) DELETE_DATA="true"; shift ;;
+      -h|--help) cmd_help; exit 0 ;;
+      *) fail "Unknown option for 'remove': $1" ;;
+    esac
+  done
+}
+
+# restore — --file is required, checked to exist before returning
+parse_restore_flags() {
+  RESTORE_FILE=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -n|--name)
+        [ -n "${2:-}" ] || fail "--name requires a value, e.g. --name n8n-test"
+        N8N_NAME="$2"; shift 2 ;;
+      --file)
+        [ -n "${2:-}" ] || fail "--file requires a path, e.g. --file backups/n8n-data_....tar.gz"
+        RESTORE_FILE="$2"; shift 2 ;;
+      -h|--help) cmd_help; exit 0 ;;
+      *) fail "Unknown option for 'restore': $1" ;;
+    esac
+  done
+  [ -n "$RESTORE_FILE" ] || fail "'restore' requires --file <path to backup>"
+  [ -f "$RESTORE_FILE" ] || fail "Backup file not found: $RESTORE_FILE"
+}
+
+# logs — optional positional target (n8n/kali/caddy), defaults to n8n
+parse_logs_flags() {
+  LOG_TARGET="n8n"
+  if [ $# -gt 0 ]; then
+    case "$1" in
+      n8n|kali|caddy) LOG_TARGET="$1"; shift ;;
+      -h|--help) cmd_help; exit 0 ;;
+    esac
+  fi
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -h|--help) cmd_help; exit 0 ;;
+      *) fail "Unknown option for 'logs': $1" ;;
+    esac
+  done
+}
+
+# ── n8n lifecycle ──────────────────────────────────────────────
+# Create-or-start n8n. Idempotent: if a container already exists and
+# matches the requested settings, it's just (re)started — nothing is
+# torn down unnecessarily. The three checks below each detect ONE kind
+# of drift between the existing container and what was requested, and
+# force a recreate when Docker/Podman can't just mutate a stopped
+# container in place (bind address, published-port layout, --add-host,
+# and --network are all fixed at `run` time, not editable via `start`).
+cmd_start() {
+  choose_engine
+  ensure_dirs
+
+  # Adopt an EXISTING container's actual host-access setting when the
+  # user didn't explicitly pass --host-access/--no-host-access this run.
+  # n8nctl defaulted this to true; n8ndeck defaults to false now that a
+  # Kali container exists — but an already-existing container must never
+  # be silently recreated just because the script's own default changed
+  # underneath it. Explicit flags still take effect normally below.
+  if [ "$HOST_ACCESS_SET" != "true" ] && container_exists "$N8N_NAME"; then
+    local existing_extra_hosts
+    existing_extra_hosts="$(engine_inspect "$N8N_NAME" --format '{{json .HostConfig.ExtraHosts}}' 2>/dev/null || echo '')"
+    case "$existing_extra_hosts" in
+      *host.docker.internal:host-gateway*) HOST_ACCESS="true" ;;
+      *) HOST_ACCESS="false" ;;
+    esac
+  fi
+
+  local needs_recreate="false"
+  if container_exists "$N8N_NAME"; then
+    # Check 1: bind address changed (e.g. localhost -> LAN) — the
+    # published port's host IP is baked in at creation time.
+    local current_bind
+    current_bind="$(engine_inspect "$N8N_NAME" \
+      --format '{{range $p, $conf := .HostConfig.PortBindings}}{{range $conf}}{{.HostIp}}{{end}}{{end}}' \
+      2>/dev/null || echo '')"
+    if [ "$HTTPS_MODE" = "off" ] && [ -n "$current_bind" ] && [ "$current_bind" != "$N8N_BIND" ]; then
+      warn "Existing container's bind address ($current_bind) doesn't match requested ($N8N_BIND) — recreating"
+      engine_rm -f "$N8N_NAME" >/dev/null
+      needs_recreate="true"
+    fi
+
+    # Check 2: HTTPS mode toggled — n8n publishes port 5678 directly
+    # when HTTPS is off, but has NO published port when Caddy is
+    # fronting it (only Caddy is host-published in that mode).
+    if [ "$needs_recreate" = "false" ]; then
+      local has_port
+      has_port="$(engine_inspect "$N8N_NAME" --format '{{if .HostConfig.PortBindings}}yes{{else}}no{{end}}' 2>/dev/null || echo '')"
+      if { [ "$HTTPS_MODE" != "off" ] && [ "$has_port" = "yes" ]; } || \
+         { [ "$HTTPS_MODE" = "off" ] && [ "$has_port" = "no" ]; }; then
+        warn "Existing container's port exposure doesn't match the requested HTTPS mode — recreating"
+        engine_rm -f "$N8N_NAME" >/dev/null
+        needs_recreate="true"
+      fi
+    fi
+  fi
+
+  # Docker can't add/remove --add-host or --network on an existing
+  # container ("start" just restarts it as-is) — without these checks,
+  # toggling host-access or enabling Kali/HTTPS after the fact would
+  # silently keep stale state with no warning at all.
+  # Check 3: host-access toggled — --add-host can't be added/removed
+  # from a container after creation, only at `run` time.
+  if [ "$needs_recreate" = "false" ] && container_exists "$N8N_NAME"; then
+    local extra_hosts wants_host_access has_host_access
+    extra_hosts="$(engine_inspect "$N8N_NAME" --format '{{json .HostConfig.ExtraHosts}}' 2>/dev/null || echo '')"
+    wants_host_access="false"; [ "$HOST_ACCESS" = "true" ] && wants_host_access="true"
+    has_host_access="false"
+    case "$extra_hosts" in
+      *host.docker.internal:host-gateway*) has_host_access="true" ;;
+    esac
+    if [ "$wants_host_access" != "$has_host_access" ]; then
+      warn "Existing container's host-access mapping doesn't match requested setting — recreating"
+      engine_rm -f "$N8N_NAME" >/dev/null
+      needs_recreate="true"
+    fi
+  fi
+
+  # Check 4: network attachment needed/not needed — n8n only joins the
+  # n8ndeck-net bridge (for container-name DNS to kali/caddy) once one
+  # of those actually exists; --network can't be attached/detached later.
+  if [ "$needs_recreate" = "false" ] && container_exists "$N8N_NAME"; then
+    local wants_net has_net net_json
+    wants_net="false"
+    if container_exists "$KALI_NAME" || [ "$HTTPS_MODE" != "off" ]; then wants_net="true"; fi
+    net_json="$(engine_inspect "$N8N_NAME" --format '{{json .NetworkSettings.Networks}}' 2>/dev/null || echo '{}')"
+    has_net="false"
+    case "$net_json" in *"\"$NETWORK_NAME\""*) has_net="true" ;; esac
+    if [ "$wants_net" != "$has_net" ]; then
+      warn "Existing container's network attachment doesn't match requested setting — recreating"
+      engine_rm -f "$N8N_NAME" >/dev/null
+      needs_recreate="true"
+    fi
+  fi
+
+  if container_running "$N8N_NAME" && [ "$needs_recreate" = "false" ]; then
+    info "$N8N_NAME is already running"
+  elif container_exists "$N8N_NAME" && [ "$needs_recreate" = "false" ]; then
+    info "Starting existing $N8N_NAME container"
+    engine_start "$N8N_NAME" >/dev/null
+  else
+    info "Creating and starting $N8N_NAME container (${BOLD}$(full_image)${NC})"
+    fix_data_ownership "$N8N_DATA"
+
+    local args=(-d --name "$N8N_NAME" --restart unless-stopped
+      -v "$N8N_DATA:/home/node/.n8n"
+      -e GENERIC_TIMEZONE="$N8N_TZ" -e TZ="$N8N_TZ")
+
+    if [ "$HTTPS_MODE" != "off" ]; then
+      local ext_host
+      if [ "$HTTPS_MODE" = "letsencrypt" ]; then ext_host="$DOMAIN"; else ext_host="$LOCAL_FQDN"; fi
+      args+=(-e N8N_PROTOCOL=https -e N8N_HOST="$ext_host" \
+             -e WEBHOOK_URL="https://$ext_host/" -e N8N_PROXY_HOPS=1)
+      note "HTTPS mode: n8n will not bind directly to the host — only Caddy is host-published"
+    else
+      args+=(-p "$N8N_BIND:5678:5678")
+      if [ "$N8N_BIND" != "127.0.0.1" ]; then
+        warn "N8N_BIND=$N8N_BIND — using N8N_SECURE_COOKIE=false since this isn't HTTPS."
+        warn "${BOLD}${RED}This exposes the n8n UI to your LAN${NC} — make sure owner/user auth is set up inside n8n."
+        args+=(-e N8N_SECURE_COOKIE=false)
+      fi
+    fi
+
+    if [ "$HOST_ACCESS" = "true" ]; then
+      args+=(--add-host=host.docker.internal:host-gateway)
+    fi
+
+    if container_exists "$KALI_NAME" || [ "$HTTPS_MODE" != "off" ]; then
+      ensure_network
+      args+=(--network "$NETWORK_NAME" --network-alias n8n)
+    fi
+
+    engine_run "${args[@]}" "$(full_image)" >/dev/null
+  fi
+
+  echo ""
+  if [ "$HTTPS_MODE" != "off" ]; then
+    local ext_host
+    if [ "$HTTPS_MODE" = "letsencrypt" ]; then ext_host="$DOMAIN"; else ext_host="$LOCAL_FQDN"; fi
+    info "n8n UI: ${BOLD}${BLUE}https://$ext_host${NC}"
+    info "Webhook base URL: ${BOLD}${BLUE}https://$ext_host/${NC}"
+  elif [ "$N8N_BIND" = "127.0.0.1" ]; then
+    info "n8n UI: ${BOLD}${BLUE}http://localhost:5678${NC}"
+  else
+    info "n8n UI: ${BOLD}${BLUE}http://$N8N_BIND:5678${NC} (or your LAN IP)"
+  fi
+  if [ "$HOST_ACCESS" = "true" ]; then
+    info "Host machine reachable from inside n8n at: ${BOLD}host.docker.internal${NC}"
+  else
+    note "Host access disabled (default) — host.docker.internal will not resolve. Use --host-access to enable."
+  fi
+  if container_exists "$KALI_NAME"; then
+    info "Kali container reachable from inside n8n at: ${BOLD}http://$KALI_NAME:<port>${NC} (on $NETWORK_NAME)"
+  fi
+
+  if [ "$HTTPS_MODE" = "off" ]; then
+    wait_for_healthy
+  else
+    note "Skipping the local health check in HTTPS mode (n8n has no host-published port) — verify via the URL above"
+  fi
+}
+
+# Polls n8n's /healthz for up to 30s after a (re)start so `start` doesn't
+# just fire-and-forget — gives immediate feedback if the container came
+# up but the app itself failed to bind. Only called when HTTPS is off,
+# since in HTTPS mode n8n has no host-published port to curl directly.
+wait_for_healthy() {
+  local host="$N8N_BIND"
+  [ "$host" = "0.0.0.0" ] && host="127.0.0.1"
+  local tries=0
+  echo -n "  waiting for n8n to respond"
+  while [ $tries -lt 30 ]; do
+    if curl -s -o /dev/null -w '' --max-time 1 "http://$host:5678/healthz" 2>/dev/null; then
+      echo ""
+      info "n8n is responding"
+      return 0
+    fi
+    echo -en "${CYAN}.${NC}"
+    sleep 1
+    tries=$((tries + 1))
+  done
+  echo ""
+  warn "n8n didn't respond within 30s — check '$SCRIPT_NAME logs'"
+}
+
+cmd_stop() {
+  choose_engine
+  if container_running "$N8N_NAME"; then
+    info "Stopping $N8N_NAME"
+    engine_stop "$N8N_NAME" >/dev/null
+  else
+    info "$N8N_NAME is not running"
+  fi
+}
+
+cmd_restart() { cmd_stop; cmd_start; }
+
+cmd_update() {
+  choose_engine
+  detect_current_config
+  info "Checking for updates to $(full_image)"
+  local after
+  engine_pull "$(full_image)" >/dev/null || fail "Failed to pull $(full_image) — check network connectivity"
+  after="$(image_id_of "$(full_image)")"
+
+  if container_exists "$N8N_NAME"; then
+    local running_id
+    running_id="$(running_image_id_of "$N8N_NAME")"
+    if [ "$running_id" = "$after" ]; then
+      info "$N8N_NAME is already running the latest image — nothing restarted"
+      return 0
+    fi
+    info "Recreating $N8N_NAME with the updated image (data volume preserved)"
+    engine_rm -f "$N8N_NAME" >/dev/null
+  else
+    info "$(full_image) is up to date locally (no existing container to compare against)"
+  fi
+  cmd_start
+}
+
+cmd_update_kali() {
+  choose_engine
+  [ -d "$KALI_DOCKERFILE_DIR" ] || fail "Kali Dockerfile not found at $KALI_DOCKERFILE_DIR"
+  info "Rebuilding $KALI_IMAGE"
+  engine_build -t "$KALI_IMAGE" "$KALI_DOCKERFILE_DIR"
+  local after
+  after="$(image_id_of "$KALI_IMAGE")"
+
+  if container_exists "$KALI_NAME"; then
+    local running_id
+    running_id="$(running_image_id_of "$KALI_NAME")"
+    if [ "$running_id" = "$after" ]; then
+      info "$KALI_NAME is already running the latest image — nothing restarted"
+      return 0
+    fi
+    info "Recreating $KALI_NAME with the rebuilt image"
+    engine_rm -f "$KALI_NAME" >/dev/null
+  else
+    info "$KALI_IMAGE built (no existing container to compare against)"
+  fi
+  cmd_kali_start
+}
+
+cmd_update_caddy() {
+  choose_engine
+  if [ "$HTTPS_MODE" = "off" ]; then
+    info "HTTPS is off — no caddy container to update"
+    return 0
+  fi
+  info "Checking for updates to $CADDY_IMAGE"
+  engine_pull "$CADDY_IMAGE" >/dev/null || fail "Failed to pull $CADDY_IMAGE — check network connectivity"
+  local after
+  after="$(image_id_of "$CADDY_IMAGE")"
+
+  if container_exists "$CADDY_NAME"; then
+    local running_id
+    running_id="$(running_image_id_of "$CADDY_NAME")"
+    if [ "$running_id" = "$after" ]; then
+      info "$CADDY_NAME is already running the latest image — nothing restarted"
+      return 0
+    fi
+  fi
+  local host=""
+  if [ "$HTTPS_MODE" = "letsencrypt" ]; then host="$DOMAIN"; else host="$LOCAL_FQDN"; fi
+  cmd_https_apply "$HTTPS_MODE" "$host" "$ACME_EMAIL"
+}
+
+cmd_update_all() {
+  cmd_update
+  if container_exists "$KALI_NAME"; then
+    cmd_update_kali
+  else
+    note "Kali container not created — skipping (run kali-build/kali-start first)"
+  fi
+  if [ "$HTTPS_MODE" != "off" ]; then
+    cmd_update_caddy
+  fi
+}
+
+# ── Status / config / logs / shell ─────────────────────────────
+# Deliberately not a generic `docker ps -a --format table` dump — that
+# sizes column widths from every container on the host, so alignment
+# could shift depending on what else is running. Loop and format
+# ourselves instead.
+cmd_status() {
+  choose_engine
+  echo ""
+  printf "${BOLD}%-20s %-22s %s${NC}\n" "NAME" "STATUS" "PORTS"
+  local any="false" name
+  for name in "$N8N_NAME" "$KALI_NAME" "$CADDY_NAME"; do
+    if container_exists "$name"; then
+      any="true"
+      local status ports status_color
+      status="$(engine_ps -a --filter "name=^${name}\$" --format '{{.Status}}')"
+      ports="$(engine_ps -a --filter "name=^${name}\$" --format '{{.Ports}}')"
+      case "$status" in
+        Up*)      status_color="$GREEN" ;;
+        Exited*)  status_color="$RED" ;;
+        Created*) status_color="$YELLOW" ;;
+        *)        status_color="$NC" ;;
+      esac
+      printf "%-20s ${status_color}%-22s${NC} %s\n" "$name" "$status" "$ports"
+    fi
+  done
+  if [ "$any" = "false" ]; then
+    printf "%-20s ${DIM}%-22s${NC}\n" "$N8N_NAME" "not created"
+    echo ""
+    warn "Nothing created yet — run '$SCRIPT_NAME start'"
+    echo ""
+    return 0
+  fi
+  echo ""
+}
+
+cmd_config() {
+  choose_engine
+  detect_current_config
+  echo ""
+  echo -e "${BOLD}${CYAN}Effective configuration${NC}"
+
+  local env_status; if [ -f "$ENV_FILE" ]; then env_status="${GREEN}found${NC}"; else env_status="${DIM}not present${NC}"; fi
+  local ha_color; if [ "$HOST_ACCESS" = "true" ]; then ha_color="$GREEN"; else ha_color="$YELLOW"; fi
+
+  printf "  %-18s ${BOLD}%s${NC}\n" "project dir" "$PROJECT_DIR"
+  printf "  %-18s ${BOLD}%s${NC}\n" "data dir" "$N8N_DATA"
+  printf "  %-18s ${BOLD}%s${NC}\n" "backups dir" "$BACKUP_DIR"
+  printf "  %-18s ${BOLD}%s${NC} (%s)\n" "env file" "$ENV_FILE" "$env_status"
+  printf "  %-18s ${BOLD}%s${NC}\n" "engine" "$ENGINE"
+  printf "  %-18s ${BOLD}%s${NC}\n" "n8n image" "$(full_image)"
+  printf "  %-18s ${BOLD}%s${NC}\n" "bind" "$N8N_BIND"
+  printf "  %-18s ${BOLD}%s${NC}\n" "timezone" "$N8N_TZ"
+  printf "  %-18s ${ha_color}%s${NC}\n" "host access" "$HOST_ACCESS"
+  printf "  %-18s ${BOLD}%s${NC}\n" "https mode" "$HTTPS_MODE"
+  case "$HTTPS_MODE" in
+    letsencrypt) printf "  %-18s ${BOLD}${BLUE}%s${NC}\n" "webhook URL" "https://$DOMAIN/" ;;
+    selfsigned)  printf "  %-18s ${BOLD}${BLUE}%s${NC}\n" "webhook URL" "https://$LOCAL_FQDN/" ;;
+    *)           printf "  %-18s %s\n" "webhook URL" "http://$N8N_BIND:5678/ (not HTTPS)" ;;
+  esac
+  local kali_status; if container_exists "$KALI_NAME"; then kali_status="${GREEN}created${NC}"; else kali_status="${DIM}not created${NC}"; fi
+  printf "  %-18s %s\n" "kali container" "$kali_status"
+  printf "  %-18s ${BOLD}%s${NC}\n" "kali image" "$KALI_IMAGE"
+  printf "  %-18s ${BOLD}%s${NC}\n" "caddy image" "$CADDY_IMAGE"
+  echo ""
+}
+
+cmd_logs() {
+  choose_engine
+  local target="${1:-n8n}" name
+  case "$target" in
+    n8n) name="$N8N_NAME" ;;
+    kali) name="$KALI_NAME" ;;
+    caddy) name="$CADDY_NAME" ;;
+    *) fail "Unknown log target '$target'. Use: n8n, kali, or caddy" ;;
+  esac
+  container_exists "$name" || fail "No container named '$name' exists yet"
+  engine_logs -f "$name"
+}
+
+cmd_shell() {
+  choose_engine
+  container_running "$N8N_NAME" || fail "$N8N_NAME is not running — start it first"
+  note "Opening a shell inside $N8N_NAME — 'exit' to leave"
+  engine_exec -it "$N8N_NAME" sh
+}
+
+# ── Backup / restore / remove ──────────────────────────────────
+cmd_backup() {
+  choose_engine
+  ensure_dirs
+  local was_running="false"
+  if container_running "$N8N_NAME"; then
+    was_running="true"
+    info "Stopping $N8N_NAME for a consistent backup"
+    engine_stop "$N8N_NAME" >/dev/null
+  fi
+
+  local ts backup_file
+  ts="$(date +%Y-%m-%d_%H%M%S)"
+  backup_file="$BACKUP_DIR/n8n-data_${ts}.tar.gz"
+  info "Archiving ${MAGENTA}$N8N_DATA${NC} -> ${MAGENTA}$backup_file${NC}"
+  tar -czf "$backup_file" -C "$(dirname "$N8N_DATA")" "$(basename "$N8N_DATA")"
+  info "Backup complete: ${BOLD}${MAGENTA}$backup_file${NC}"
+
+  if [ -d "$KALI_WORKDIR" ] && [ -n "$(ls -A "$KALI_WORKDIR" 2>/dev/null || true)" ]; then
+    local kali_backup_file="$BACKUP_DIR/kali-workdir_${ts}.tar.gz"
+    info "Archiving ${MAGENTA}$KALI_WORKDIR${NC} -> ${MAGENTA}$kali_backup_file${NC}"
+    tar -czf "$kali_backup_file" -C "$(dirname "$KALI_WORKDIR")" "$(basename "$KALI_WORKDIR")"
+    info "Backup complete: ${BOLD}${MAGENTA}$kali_backup_file${NC}"
+  fi
+
+  if [ "$was_running" = "true" ]; then
+    info "Restarting $N8N_NAME"
+    engine_start "$N8N_NAME" >/dev/null
+    [ "$HTTPS_MODE" = "off" ] && wait_for_healthy
+  fi
+}
+
+cmd_restore() {
+  choose_engine
+  local was_running="false"
+  if container_running "$N8N_NAME"; then
+    was_running="true"
+    warn "Stopping $N8N_NAME to restore data"
+    engine_stop "$N8N_NAME" >/dev/null
+  fi
+
+  if [ "$ASSUME_YES" != "true" ]; then
+    warn "This will overwrite the current contents of ${MAGENTA}$N8N_DATA${NC}"
+    read -r -p "  type 'yes' to continue: " confirm
+    [ "$confirm" = "yes" ] || { info "Restore cancelled"; return 0; }
+  fi
+
+  rm -rf "${N8N_DATA:?}"/*
+  tar -xzf "$RESTORE_FILE" -C "$(dirname "$N8N_DATA")"
+  fix_data_ownership "$N8N_DATA"
+  info "Restore complete from ${BOLD}${MAGENTA}$RESTORE_FILE${NC}"
+
+  if [ "$was_running" = "true" ]; then
+    info "Restarting $N8N_NAME"
+    engine_start "$N8N_NAME" >/dev/null
+    [ "$HTTPS_MODE" = "off" ] && wait_for_healthy
+  fi
+}
+
+cmd_remove() {
+  choose_engine
+  if container_exists "$N8N_NAME"; then
+    info "Removing container $N8N_NAME"
+    engine_rm -f "$N8N_NAME" >/dev/null
+  else
+    info "No container named $N8N_NAME to remove"
+  fi
+
+  if [ "$DELETE_DATA" = "true" ]; then
+    warn "${BOLD}${RED}This will permanently delete $N8N_DATA${NC}"
+    local confirm="no"
+    if [ "$ASSUME_YES" = "true" ]; then
+      confirm="yes"
+    else
+      read -r -p "  type 'yes' to continue: " confirm
+    fi
+    if [ "$confirm" = "yes" ]; then
+      rm -rf "$N8N_DATA"
+      info "Deleted $N8N_DATA"
+    else
+      info "Data directory left in place"
+    fi
+  fi
+}
+
+# ── Kali lifecycle ──────────────────────────────────────────────
+cmd_kali_build() {
+  choose_engine
+  [ -d "$KALI_DOCKERFILE_DIR" ] || fail "Kali Dockerfile not found at $KALI_DOCKERFILE_DIR"
+  info "Building $KALI_IMAGE (this can take a few minutes on first build)"
+  engine_build -t "$KALI_IMAGE" "$KALI_DOCKERFILE_DIR"
+  info "Kali image built: ${BOLD}$KALI_IMAGE${NC}"
+}
+
+cmd_kali_start() {
+  choose_engine
+  ensure_dirs
+  if ! image_exists "$KALI_IMAGE"; then
+    info "Kali image not found — building it first"
+    cmd_kali_build
+  fi
+  ensure_network
+
+  if container_running "$KALI_NAME"; then
+    info "$KALI_NAME is already running"
+  elif container_exists "$KALI_NAME"; then
+    info "Starting existing $KALI_NAME container"
+    engine_start "$KALI_NAME" >/dev/null
+  else
+    info "Creating and starting $KALI_NAME container"
+    local args=(-d --name "$KALI_NAME" --restart unless-stopped
+      --network "$NETWORK_NAME" --network-alias "$KALI_NAME"
+      -v "$KALI_WORKDIR:/work"
+      --entrypoint sleep)
+    if [ "$KALI_HOST_ACCESS" = "true" ]; then
+      args+=(--add-host=host.docker.internal:host-gateway)
+    fi
+    engine_run "${args[@]}" "$KALI_IMAGE" infinity >/dev/null
+  fi
+
+  echo ""
+  info "$KALI_NAME ready — reachable from n8n at ${BOLD}http://$KALI_NAME:<port>${NC} on $NETWORK_NAME"
+  if [ "$KALI_HOST_ACCESS" != "true" ]; then
+    note "Host access disabled (default) — Kali cannot reach the host machine. Use --kali-host-access to enable."
+  fi
+  note "n8n needs to be (re)started once Kali exists so it joins the same network — run '$SCRIPT_NAME start' if it's already running"
+}
+
+cmd_kali_stop() {
+  choose_engine
+  if container_running "$KALI_NAME"; then
+    info "Stopping $KALI_NAME"
+    engine_stop "$KALI_NAME" >/dev/null
+  else
+    info "$KALI_NAME is not running"
+  fi
+}
+
+cmd_kali_restart() { cmd_kali_stop; cmd_kali_start; }
+
+cmd_kali_remove() {
+  choose_engine
+  if container_exists "$KALI_NAME"; then
+    info "Removing container $KALI_NAME"
+    engine_rm -f "$KALI_NAME" >/dev/null
+  else
+    info "No container named $KALI_NAME to remove"
+  fi
+}
+
+cmd_kali_shell() {
+  choose_engine
+  container_running "$KALI_NAME" || fail "$KALI_NAME is not running — run '$SCRIPT_NAME kali-start' first"
+  note "Opening a shell inside $KALI_NAME — 'exit' to leave"
+  engine_exec -it "$KALI_NAME" bash
+}
+
+# ── HTTPS / Caddy ───────────────────────────────────────────────
+# Generates (or regenerates, if the FQDN changed) a self-signed cert for
+# `https selfsigned` mode. Skips regeneration when a cert already exists
+# for the same CN, so re-running `start`/`https selfsigned` repeatedly
+# doesn't churn the certificate or trip browser re-warnings needlessly.
+generate_selfsigned_cert() {
+  local fqdn="$1"
+  mkdir -p "$CADDY_CERTS"
+  if [ -f "$CADDY_CERTS/local.crt" ] && [ -f "$CADDY_CERTS/local.key" ]; then
+    local existing_cn
+    existing_cn="$(openssl x509 -noout -subject -in "$CADDY_CERTS/local.crt" 2>/dev/null | sed -n 's/.*CN *= *//p')" || true
+    if [ "$existing_cn" = "$fqdn" ]; then
+      return 0
+    fi
+    note "Local FQDN changed (${existing_cn:-none} -> $fqdn) — regenerating self-signed cert"
+  fi
+  info "Generating self-signed certificate for $fqdn"
+  openssl req -x509 -nodes -newkey rsa:2048 \
+    -keyout "$CADDY_CERTS/local.key" \
+    -out "$CADDY_CERTS/local.crt" \
+    -days 825 \
+    -subj "/CN=$fqdn" \
+    -addext "subjectAltName=DNS:$fqdn" \
+    2>/dev/null
+}
+
+# Writes the Caddyfile for `https selfsigned` — auto_https is off since
+# Caddy would otherwise try (and fail) to get a real ACME cert for a
+# local/non-public hostname; TLS uses the cert from generate_selfsigned_cert.
+write_caddyfile_selfsigned() {
+  local fqdn="$1"
+  cat > "$CADDYFILE" << EOF
+{
+    auto_https off
+}
+
+https://${fqdn} {
+    tls /certs/local.crt /certs/local.key
+    reverse_proxy ${N8N_NAME}:5678
+}
+EOF
+}
+
+# Writes the Caddyfile for `https letsencrypt` — Caddy handles ACME
+# issuance/renewal itself once ports 80/443 are reachable from the internet.
+write_caddyfile_letsencrypt() {
+  local domain="$1" email="$2"
+  cat > "$CADDYFILE" << EOF
+{
+    email ${email}
+}
+
+${domain} {
+    reverse_proxy ${N8N_NAME}:5678
+}
+EOF
+}
+
+# Applies one HTTPS mode end-to-end: validates the mode's required
+# inputs, (re)writes the Caddyfile/cert, persists settings to
+# n8ndeck.env, recreates n8n with the matching env vars (via cmd_start,
+# which only actually recreates if config drifted — see cmd_start's
+# recreate checks), then (re)creates the caddy container itself.
+cmd_https_apply() {
+  choose_engine
+  local mode="$1" host="${2:-}" email="${3:-}"
+  case "$mode" in
+    off|selfsigned|letsencrypt) : ;;
+    *) fail "Unknown https mode '$mode'. Use: off, selfsigned, or letsencrypt" ;;
+  esac
+  if [ "$mode" = "letsencrypt" ]; then
+    [ -n "$host" ] || fail "letsencrypt mode requires a domain (--domain <your-domain>)"
+    [ -n "$email" ] || fail "letsencrypt mode requires an email for ACME registration (--email you@example.com)"
+  fi
+  if [ "$mode" = "selfsigned" ] && [ -z "$host" ]; then
+    host="$(hostname -f 2>/dev/null || hostname)"
+  fi
+
+  ensure_dirs
+  ensure_network
+
+  if [ "$mode" = "off" ]; then
+    HTTPS_MODE="off"
+    persist_env_var HTTPS_MODE "off"
+    if container_exists "$CADDY_NAME"; then
+      info "Removing caddy container (HTTPS disabled)"
+      engine_rm -f "$CADDY_NAME" >/dev/null
+    fi
+    info "HTTPS disabled — recreating $N8N_NAME on plain HTTP if its config doesn't already match"
+    cmd_start
+    return 0
+  fi
+
+  if [ "$mode" = "selfsigned" ]; then
+    LOCAL_FQDN="$host"
+    generate_selfsigned_cert "$LOCAL_FQDN"
+    write_caddyfile_selfsigned "$LOCAL_FQDN"
+    persist_env_var HTTPS_MODE "selfsigned"
+    persist_env_var LOCAL_FQDN "$LOCAL_FQDN"
+  else
+    DOMAIN="$host"
+    ACME_EMAIL="$email"
+    write_caddyfile_letsencrypt "$DOMAIN" "$ACME_EMAIL"
+    persist_env_var HTTPS_MODE "letsencrypt"
+    persist_env_var DOMAIN "$DOMAIN"
+    persist_env_var ACME_EMAIL "$ACME_EMAIL"
+    warn "Let's Encrypt requires ports 80/443 reachable from the internet and DNS for $DOMAIN pointing here"
+  fi
+  HTTPS_MODE="$mode"
+
+  info "Recreating $N8N_NAME with HTTPS env vars if not already matching"
+  cmd_start
+
+  if container_exists "$CADDY_NAME"; then
+    engine_rm -f "$CADDY_NAME" >/dev/null
+  fi
+  info "Starting caddy container"
+  local cargs=(-d --name "$CADDY_NAME" --restart unless-stopped
+    --network "$NETWORK_NAME" --network-alias "$CADDY_NAME"
+    -p 80:80 -p 443:443
+    -v "$CADDYFILE:/etc/caddy/Caddyfile"
+    -v "$CADDY_CERTS:/certs:ro"
+    -v "$CADDY_DATA:/data"
+    -v "$CADDY_CONFIG:/config")
+  engine_run "${cargs[@]}" "$CADDY_IMAGE" >/dev/null
+
+  echo ""
+  if [ "$mode" = "selfsigned" ]; then
+    info "n8n UI: ${BOLD}${BLUE}https://$LOCAL_FQDN${NC} (self-signed — browser will warn once, accept it)"
+    note "Other machines on your LAN need an /etc/hosts entry for $LOCAL_FQDN to resolve it"
+  else
+    info "n8n UI: ${BOLD}${BLUE}https://$DOMAIN${NC} (Let's Encrypt — first request may take a few seconds to provision)"
+  fi
+}
+
+# Parses `https <mode> [options]` and routes to cmd_https_apply with the
+# right positional args for that mode (selfsigned needs an FQDN,
+# letsencrypt needs a domain + ACME email, off needs neither).
+cmd_https_dispatch() {
+  local mode="${1:-}"
+  [ -n "$mode" ] || fail "'https' requires a mode: off, selfsigned, or letsencrypt"
+  shift || true
+  local domain="" email="" local_fqdn=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --domain) [ -n "${2:-}" ] || fail "--domain requires a value"; domain="$2"; shift 2 ;;
+      --email) [ -n "${2:-}" ] || fail "--email requires a value"; email="$2"; shift 2 ;;
+      --local-fqdn) [ -n "${2:-}" ] || fail "--local-fqdn requires a value"; local_fqdn="$2"; shift 2 ;;
+      -h|--help) cmd_help; exit 0 ;;
+      *) fail "Unknown option for 'https': $1" ;;
+    esac
+  done
+  case "$mode" in
+    off) cmd_https_apply off "" ;;
+    selfsigned) cmd_https_apply selfsigned "$local_fqdn" ;;
+    letsencrypt) cmd_https_apply letsencrypt "$domain" "$email" ;;
+    *) fail "Unknown https mode '$mode'. Use: off, selfsigned, or letsencrypt" ;;
+  esac
+}
+
+# ── Whiptail TUI ────────────────────────────────────────────────
+WHIPTAIL_BACKTITLE="n8ndeck — n8n + Kali control panel"
+
+ensure_whiptail() {
+  if command -v whiptail >/dev/null 2>&1; then
+    return 0
+  fi
+  warn "whiptail not found — installing it"
+  if sudo apt-get update && sudo apt-get install -y whiptail; then
+    info "whiptail installed"
+  else
+    error "Could not install whiptail — falling back to CLI usage. Run '$SCRIPT_NAME help' for flags."
+    exit 1
+  fi
+}
+
+# Thin wrappers around whiptail's dialog types, so menu_* functions below
+# don't repeat --backtitle/fd-juggling every call. The `3>&1 1>&2 2>&3`
+# dance on wt_menu/wt_input redirects whiptail's dialog result (normally
+# printed to fd 3) onto stdout so it can be captured with `$(...)`, while
+# swapping the actual dialog drawing onto stderr so it still renders.
+wt_menu()  { whiptail --backtitle "$WHIPTAIL_BACKTITLE" --title "$1" --menu "$2" "$3" "$4" "$5" "${@:6}" 3>&1 1>&2 2>&3; }
+wt_yesno() { whiptail --backtitle "$WHIPTAIL_BACKTITLE" --title "$1" --yesno "$2" "${3:-10}" "${4:-60}"; }
+wt_input() { whiptail --backtitle "$WHIPTAIL_BACKTITLE" --title "$1" --inputbox "$2" "${4:-10}" "${5:-60}" "$3" 3>&1 1>&2 2>&3; }
+wt_msg()   { whiptail --backtitle "$WHIPTAIL_BACKTITLE" --title "$1" --msgbox "$2" "${3:-12}" "${4:-70}"; }
+
+# Runs a plain cmd_* function (not a whiptail dialog) from inside the
+# TUI: clears the screen so its normal colored CLI output is readable,
+# then pauses so the output stays on screen until the user's ready to
+# go back to the menu instead of flashing by.
+run_raw() {
+  clear
+  "$@" || true
+  echo ""
+  read -r -p "Press Enter to return to the menu..." _ || true
+}
+
+# n8n submenu: start/stop/restart/shell/remove
+menu_n8n() {
+  local choice
+  while true; do
+    choice="$(wt_menu "n8n" "Manage the n8n container ($N8N_NAME)" 18 64 7 \
+      "start"   "Start / create n8n" \
+      "stop"    "Stop n8n" \
+      "restart" "Restart n8n" \
+      "shell"   "Open a shell inside n8n" \
+      "remove"  "Remove the n8n container" \
+      "back"    "Back to main menu")" || return 0
+    case "$choice" in
+      start) run_raw cmd_start ;;
+      stop) run_raw cmd_stop ;;
+      restart) run_raw cmd_restart ;;
+      shell) run_raw cmd_shell ;;
+      remove)
+        if wt_yesno "Remove n8n" "Remove the $N8N_NAME container? (n8n-data/ is kept unless you also confirm deleting it)"; then
+          DELETE_DATA="false"
+          if wt_yesno "Delete data too?" "Also permanently delete n8n-data/?\n\nChoose No to just remove the container and keep your workflows."; then
+            DELETE_DATA="true"
+            ASSUME_YES="true"
+          fi
+          run_raw cmd_remove
+          ASSUME_YES="false"
+        fi
+        ;;
+      back|"") return 0 ;;
+    esac
+  done
+}
+
+# Kali submenu: build/start/stop/restart/shell/remove
+menu_kali() {
+  local choice
+  while true; do
+    choice="$(wt_menu "Kali" "Manage the Kali tooling container ($KALI_NAME)" 20 64 7 \
+      "build"   "Build/rebuild the Kali image" \
+      "start"   "Start / create Kali" \
+      "stop"    "Stop Kali" \
+      "restart" "Restart Kali" \
+      "shell"   "Open a shell inside Kali" \
+      "remove"  "Remove the Kali container" \
+      "back"    "Back to main menu")" || return 0
+    case "$choice" in
+      build) run_raw cmd_kali_build ;;
+      start) run_raw cmd_kali_start ;;
+      stop) run_raw cmd_kali_stop ;;
+      restart) run_raw cmd_kali_restart ;;
+      shell) run_raw cmd_kali_shell ;;
+      remove)
+        if wt_yesno "Remove Kali" "Remove the $KALI_NAME container? (kali-workdir/ data is kept)"; then
+          run_raw cmd_kali_remove
+        fi
+        ;;
+      back|"") return 0 ;;
+    esac
+  done
+}
+
+# HTTPS submenu: pick off/selfsigned/letsencrypt, prompting for the
+# FQDN/domain/email each mode needs before calling cmd_https_apply
+menu_https() {
+  local choice
+  while true; do
+    choice="$(wt_menu "HTTPS / Domain" "Current mode: $HTTPS_MODE" 18 64 4 \
+      "selfsigned"  "Local hostname/FQDN + self-signed cert" \
+      "letsencrypt" "Real domain + Let's Encrypt (needs ports 80/443)" \
+      "off"         "Disable HTTPS — back to plain HTTP" \
+      "back"        "Back to main menu")" || return 0
+    case "$choice" in
+      selfsigned)
+        local suggestion fqdn
+        suggestion="$(hostname -f 2>/dev/null || hostname)"
+        fqdn="$(wt_input "Local FQDN" "Hostname/FQDN to use for the self-signed certificate:" "${LOCAL_FQDN:-$suggestion}")" || continue
+        [ -n "$fqdn" ] || continue
+        run_raw cmd_https_apply selfsigned "$fqdn"
+        ;;
+      letsencrypt)
+        local domain email
+        domain="$(wt_input "Domain" "Domain name (must already point at this machine):" "$DOMAIN")" || continue
+        [ -n "$domain" ] || continue
+        email="$(wt_input "ACME email" "Email address for Let's Encrypt registration:" "$ACME_EMAIL")" || continue
+        [ -n "$email" ] || continue
+        run_raw cmd_https_apply letsencrypt "$domain" "$email"
+        ;;
+      off) run_raw cmd_https_apply off "" ;;
+      back|"") return 0 ;;
+    esac
+  done
+}
+
+# Updates submenu: n8n / kali / caddy / all — each still diff-checked,
+# so picking these from the menu is never a blind forced restart
+menu_updates() {
+  local choice
+  while true; do
+    choice="$(wt_menu "Updates" "Only recreates a container if its image actually changed" 16 66 5 \
+      "n8n"   "Update n8n" \
+      "kali"  "Rebuild Kali" \
+      "caddy" "Update caddy (if HTTPS is on)" \
+      "all"   "Update everything" \
+      "back"  "Back to main menu")" || return 0
+    case "$choice" in
+      n8n) run_raw cmd_update ;;
+      kali) run_raw cmd_update_kali ;;
+      caddy) run_raw cmd_update_caddy ;;
+      all) run_raw cmd_update_all ;;
+      back|"") return 0 ;;
+    esac
+  done
+}
+
+# Backup/restore submenu: create a backup, or pick one of the existing
+# backups/*.tar.gz files from a list to restore
+menu_backup() {
+  local choice
+  while true; do
+    choice="$(wt_menu "Backup & Restore" "n8n-data/ -> backups/" 16 64 3 \
+      "backup"  "Create a backup now" \
+      "restore" "Restore from a backup file" \
+      "back"    "Back to main menu")" || return 0
+    case "$choice" in
+      backup) run_raw cmd_backup ;;
+      restore)
+        local items=() f
+        while IFS= read -r f; do
+          items+=("$f" "$(basename "$f")")
+        done < <(ls -1t "$BACKUP_DIR"/*.tar.gz 2>/dev/null || true)
+        if [ "${#items[@]}" -eq 0 ]; then
+          wt_msg "Restore" "No backup files found in $BACKUP_DIR"
+          continue
+        fi
+        local picked
+        picked="$(wt_menu "Restore" "Choose a backup to restore" 20 76 10 "${items[@]}")" || continue
+        [ -n "$picked" ] || continue
+        if wt_yesno "Confirm restore" "This overwrites the current n8n-data/ with:\n$(basename "$picked")\n\nContinue?"; then
+          RESTORE_FILE="$picked"
+          ASSUME_YES="true"
+          run_raw cmd_restore
+          ASSUME_YES="false"
+        fi
+        ;;
+      back|"") return 0 ;;
+    esac
+  done
+}
+
+# Logs submenu: pick a container, then stream cmd_logs until Ctrl+C
+menu_logs() {
+  local choice
+  choice="$(wt_menu "Logs" "Choose a container" 16 60 4 \
+    "n8n"   "n8n logs" \
+    "kali"  "kali logs" \
+    "caddy" "caddy logs" \
+    "back"  "Back")" || return 0
+  case "$choice" in
+    n8n|kali|caddy)
+      clear
+      note "Following $choice logs — Ctrl+C to return to the menu"
+      cmd_logs "$choice" || true
+      read -r -p "Press Enter to return to the menu..." _ || true
+      ;;
+  esac
+}
+
+# Engine submenu: switch to Docker (must already be installed) or
+# Podman (offers to install it first if it isn't present yet)
+menu_engine() {
+  local choice
+  while true; do
+    detect_engines
+    choice="$(wt_menu "Engine" "Active: $ENGINE  (docker: $DOCKER_PRESENT, podman: $PODMAN_PRESENT)" 16 66 4 \
+      "docker" "Switch to Docker" \
+      "podman" "Switch to Podman (installs it if missing)" \
+      "back"   "Back to main menu")" || return 0
+    case "$choice" in
+      docker)
+        if [ "$DOCKER_PRESENT" = "true" ]; then
+          run_raw cmd_engine_switch docker
+        else
+          wt_msg "Docker" "Docker isn't installed. Install it from the CLI: $SCRIPT_NAME install-docker"
+        fi
+        ;;
+      podman)
+        if [ "$PODMAN_PRESENT" != "true" ]; then
+          if wt_yesno "Install Podman" "Podman isn't installed yet. Install it now (requires sudo)?"; then
+            run_raw install_podman
+          else
+            continue
+          fi
+        fi
+        detect_engines
+        [ "$PODMAN_PRESENT" = "true" ] && run_raw cmd_engine_switch podman
+        ;;
+      back|"") return 0 ;;
+    esac
+  done
+}
+
+# Top-level menu — routes to each submenu above, or runs a one-shot
+# cmd_* directly (status/config) via run_raw
+menu_main() {
+  local choice
+  while true; do
+    choice="$(wt_menu "n8ndeck" "Main menu — engine: $ENGINE, https: $HTTPS_MODE" 20 66 10 \
+      "n8n"      "Start / stop / update n8n" \
+      "kali"     "Manage the Kali tooling container" \
+      "https"    "Configure HTTPS / domain / webhook URL" \
+      "updates"  "Check for and apply updates" \
+      "backup"   "Backup & restore n8n data" \
+      "logs"     "View logs" \
+      "status"   "Show container status" \
+      "engine"   "Container engine settings (Docker/Podman)" \
+      "config"   "Show effective configuration" \
+      "exit"     "Exit n8ndeck")" || return 0
+    case "$choice" in
+      n8n) menu_n8n ;;
+      kali) menu_kali ;;
+      https) menu_https ;;
+      updates) menu_updates ;;
+      backup) menu_backup ;;
+      logs) menu_logs ;;
+      status) run_raw cmd_status ;;
+      engine) menu_engine ;;
+      config) run_raw cmd_config ;;
+      exit|"") return 0 ;;
+    esac
+  done
+}
+
+# Entry point for the interactive TUI. whiptail is a terminal (ncurses)
+# dialog tool, not a GUI — it needs no X11/desktop, only a real terminal.
+# That means this menu works identically at a local console or over an
+# interactive SSH session (SSH allocates a pseudo-TTY by default), so a
+# headless/CLI-only box works fine here. The check below only guards the
+# case where stdin/stdout AREN'T a TTY at all (e.g. output piped, or a
+# non-interactive `ssh host cmd` with no pty, or cron) — there's no
+# terminal to draw a dialog into, so it falls back to plain help text
+# instead of crashing. Every command is also directly runnable as
+# `./n8ndeck <command> [flags]`, so scripting/automation over SSH never
+# needs a TTY at all.
+cmd_menu() {
+  if [ ! -t 0 ] || [ ! -t 1 ]; then
+    cmd_help
+    return 0
+  fi
+  ensure_whiptail
+  choose_engine
+  command -v sudo >/dev/null 2>&1 && { sudo -v 2>/dev/null || true; }
+  menu_main
+  clear
+}
+
+# ── Dispatch ───────────────────────────────────────────────────
+# Entry point for every invocation. No args -> "menu" (the TUI, which
+# itself falls back to help text without a TTY — see cmd_menu above).
+# Each branch parses that command's own flags, then calls its cmd_*
+# function; anything not matched here falls through to fail() in the
+# catch-all `*)` case, which always prints the problem + full help.
+COMMAND="${1:-menu}"
+[ $# -gt 0 ] && shift
+
+case "$COMMAND" in
+  start) parse_start_flags "$@"; cmd_start ;;
+  restart) parse_start_flags "$@"; cmd_restart ;;
+  update) parse_start_flags "$@"; cmd_update ;;
+  update-kali) parse_common_flags "$@"; cmd_update_kali ;;
+  update-caddy) parse_common_flags "$@"; cmd_update_caddy ;;
+  update-all) parse_common_flags "$@"; cmd_update_all ;;
+  stop) parse_common_flags "$@"; cmd_stop ;;
+  status) parse_common_flags "$@"; cmd_status ;;
+  config) parse_common_flags "$@"; cmd_config ;;
+  logs) parse_logs_flags "$@"; cmd_logs "$LOG_TARGET" ;;
+  shell) parse_common_flags "$@"; cmd_shell ;;
+  backup) parse_common_flags "$@"; cmd_backup ;;
+  restore) parse_restore_flags "$@"; cmd_restore ;;
+  remove) parse_remove_flags "$@"; cmd_remove ;;
+  kali-build) parse_common_flags "$@"; cmd_kali_build ;;
+  kali-start) parse_kali_flags "$@"; cmd_kali_start ;;
+  kali-stop) parse_common_flags "$@"; cmd_kali_stop ;;
+  kali-restart) parse_kali_flags "$@"; cmd_kali_restart ;;
+  kali-remove) parse_common_flags "$@"; cmd_kali_remove ;;
+  kali-shell) parse_common_flags "$@"; cmd_kali_shell ;;
+  kali-logs) parse_common_flags "$@"; cmd_logs kali ;;
+  https) cmd_https_dispatch "$@" ;;
+  engine)
+    [ -n "${1:-}" ] || fail "'engine' requires a value: docker or podman"
+    cmd_engine_switch "$1"
+    ;;
+  install-docker) install_docker ;;
+  install-podman) install_podman ;;
+  menu) cmd_menu ;;
+  help|-h|--help) cmd_help ;;
+  *) fail "Unknown command: $COMMAND" ;;
+esac
