@@ -1,285 +1,183 @@
 # n8ndeck
 
-Interactive control panel for an **n8n + Kali tooling container** stack,
-with a `whiptail` text UI, Docker/Podman engine support, and optional
-HTTPS via a real domain (Let's Encrypt) or a local hostname/FQDN
-(self-signed cert), fronted by Caddy. Successor to `n8nctl`.
+Interactive control panel for running self-hosted [n8n](https://n8n.io/)
+alongside an isolated Kali Linux tooling container — a single bash script
+with a whiptail TUI, full CLI flags for scripting, Docker/Podman engine
+support (including rootless Podman), and HTTPS via Let's Encrypt or a
+self-signed cert. Successor to an earlier `n8nctl` script.
 
-Everything the script needs lives next to it in this same folder — no
-external state, no install step beyond having a container engine.
+Everything lives flat, next to the script itself:
 
-```bash
-./n8ndeck                       # interactive menu (needs a terminal)
-./n8ndeck <command> [options]   # one-shot, scriptable — same thing the menu calls
-./n8ndeck help                  # full command/flag reference, always available
+```
+n8ndeck            this script
+n8ndeck.env        auto-created/updated settings (engine, https, etc.)
+n8n-data/          n8n's persistent state
+backups/           timestamped snapshots of n8n-data/
+kali/              Kali image Dockerfile + scripts
+kali-workdir/      persistent scratch/output for Kali tools
+caddy/             HTTPS reverse-proxy config + state
 ```
 
-Any unknown command, unknown flag, or missing flag value prints the
-specific problem and then the same full help text — you never have to
-go hunting for the right syntax.
+## Why
 
----
+n8n workflows often need to reach out to something else — a script on the
+host, or an actual pentest/recon tool. n8ndeck gives you both, wired up and
+isolated:
 
-## Running it over SSH / on a CLI-only (headless) machine
+- **Host access** — n8n can resolve `host.docker.internal` and reach the
+  real host machine. Also the right setup when an **external** service
+  (e.g. a cloud webhook) needs to call back into n8n — point it at the
+  machine's real hostname/FQDN, not `localhost`.
+- **Kali tooling container** — a small recon/pentest CLI toolbox (nmap,
+  whois, dig, netcat, curl, jq, ssh, git, python3, ...) that n8n reaches
+  over an internal container network, keeping those tools off the host
+  entirely.
 
-**Short answer: yes, it already works fully over SSH, including the
-interactive menu — no GUI, X server, or desktop environment required
-anywhere.**
-
-The interactive menu (`./n8ndeck` with no arguments) is built on
-[`whiptail`](https://en.wikipedia.org/wiki/Newt_(programming_library)),
-a **terminal** dialog tool (it draws boxes/menus using ncurses escape
-sequences, the same way `nano`, `top`, or `htop` do) — not a graphical
-toolkit. It has zero dependency on X11, Wayland, or a desktop
-environment. Because of that:
-
-- Run locally at the physical console → the menu renders in that terminal.
-- Run over `ssh user@host` (interactive) → SSH allocates a pseudo-terminal
-  (pty) for you by default, and the menu renders in it identically. There
-  is nothing special to configure — this is the normal, default way SSH
-  sessions work.
-- If `whiptail` isn't installed yet on a fresh headless box, `n8ndeck`
-  notices and installs it automatically via `apt` the first time you
-  launch the menu.
-
-The one case that intentionally does **not** try to draw a menu is when
-stdin or stdout isn't a real terminal at all — e.g. output piped to
-another program, a `cron` job, or a non-interactive one-shot like
-`ssh host '/path/n8ndeck' < /dev/null`. In that situation the script
-detects there's no TTY to draw into and safely falls back to printing
-the help text instead of failing with a confusing curses error.
-
-Either way, **every command is also directly runnable non-interactively**
-— you don't need the menu or even a pty at all for scripting/automation:
-
-```bash
-ssh user@host '/opt/n8ndeck/n8ndeck status'
-ssh user@host '/opt/n8ndeck/n8ndeck start --host-access'
-ssh -t user@host '/opt/n8ndeck/n8ndeck'        # force a pty -> get the interactive menu
-```
-
-So in practice you get both styles for free, from the same script, on
-the same headless machine: the friendly interactive menu when you're at
-a real terminal (local or SSH), and plain scriptable commands when you
-aren't.
-
----
-
-## Folder layout
-
-Everything lives flat, next to this script:
-
-| Path | What it is |
-|---|---|
-| `n8ndeck` | this script |
-| `n8ndeck.env` | auto-created/updated settings (engine, HTTPS mode, domain, ...) |
-| `n8n-data/` | n8n's persistent state — workflows, credentials, SQLite DB |
-| `backups/` | timestamped `tar.gz` snapshots of `n8n-data/` (and `kali-workdir/`) |
-| `kali/` | Dockerfile + scripts for the Kali tooling image |
-| `kali-workdir/` | persistent scratch/output space, mounted at `/work` in Kali |
-| `caddy/` | Caddyfile + certs + state for the HTTPS reverse proxy |
-| `docs/` | deep-dive docs: `usage.md`, `https-setup.md`, `kali-tools.md`, `troubleshooting.md` |
-
-`n8ndeck.env` is sourced automatically on every run if present — it's
-how the script remembers your container engine choice, HTTPS mode, and
-domain/FQDN between invocations. It's plain `KEY="value"` lines, safe to
-read, but let the script manage it (`persist_env_var` writes it
-atomically) rather than hand-editing it while a command is running.
-
----
+Both are independent, opt-in settings — use one, the other, both, or
+neither, and toggle either without disturbing the other.
 
 ## Requirements
 
-- **bash** (the script uses `set -euo pipefail` and bash-only syntax).
-- **Docker or Podman.** If neither is found, the script walks you through
-  installing one via `apt` (Debian/Ubuntu/Kali-family distros).
-- **whiptail** — only needed for the interactive menu; auto-installed via
-  `apt` on first use if missing.
-- **openssl** — only needed for `https selfsigned` (certificate generation).
-- **curl** — used for the post-start health check (`wait_for_healthy`).
+- Linux, bash
+- Docker or Podman (n8ndeck can install either via `install-docker` /
+  `install-podman`)
+- `whiptail` for the interactive menu (auto-installed on first use if
+  missing) — the CLI works without it
+- `openssl` (self-signed HTTPS), `curl` (health checks)
 
----
+## Usage
 
-## Quick start
-
-```bash
-cd /path/to/this/folder
-./n8ndeck start           # create + start n8n, localhost-only by default
-./n8ndeck status           # see what's running
-./n8ndeck kali-start        # bring up the Kali tooling container too
+```
+./n8ndeck                       Launch the interactive menu (needs a TTY)
+./n8ndeck <command> [options]   Run one command directly (scriptable)
+./n8ndeck help                  Full command/flag reference
 ```
 
-n8n's UI is then at `http://localhost:5678` (or wherever `config` says,
-if you changed the bind address or turned HTTPS on).
+Any unknown command, unknown flag, or missing flag value prints the
+specific problem followed by the full help text — you never have to go
+hunting for usage info.
 
----
+## Commands
 
-## Full command reference
-
-### n8n lifecycle
+### n8n
 
 | Command | What it does |
 |---|---|
-| `start` | Create/start n8n. Idempotent — safe to run any time; only recreates the container if the requested settings (bind address, HTTPS mode, host-access, network attachment) actually drifted from what's running. |
-| `stop` | Stop n8n. The container itself is kept (fast to start again). |
-| `restart` | `stop` then `start`. |
-| `update` | Pull the latest image (or `--image-tag`) and recreate — but **only if** the running container isn't already on that exact image ID. A no-op update causes zero downtime. |
-| `status` | Show status (running/stopped/not created) and ports for n8n, kali, and caddy — whichever of them exist. |
-| `config` | Print the effective settings without starting or changing anything — reads them back from the real container where possible, not just the env file. |
-| `logs [n8n\|kali\|caddy]` | Follow logs for a container; target defaults to `n8n`. |
-| `shell` | Open a shell (`sh`) inside the running n8n container. |
-| `backup` | Snapshot `n8n-data/` (and `kali-workdir/` if it has content) into `backups/` as timestamped `.tar.gz` files. Briefly stops n8n for a consistent snapshot, then restarts it if it was running. |
-| `restore --file <path>` | Restore `n8n-data/` from a backup file — **overwrites current data**. Asks for a typed `yes` confirmation (or a dialog confirmation from the TUI). |
-| `remove [--data]` | Stop and remove the n8n container. Add `--data` to also permanently delete `n8n-data/` (confirmation required). |
+| `start` | Create/start n8n |
+| `stop` | Stop n8n (container preserved) |
+| `restart` | Stop then start |
+| `update` | Pull latest (or `--image-tag`) and recreate, only if it changed |
+| `status` | Show status of n8n, kali, and caddy (whichever exist) |
+| `config` | Show effective settings without starting anything |
+| `logs [target]` | Follow logs — target is `n8n` (default), `kali`, or `caddy` |
+| `shell` | Open a shell inside the running n8n container |
+| `backup` | Snapshot `n8n-data/` (and `kali-workdir/` if non-empty) into `backups/` |
+| `restore` | Restore `n8n-data/` from a backup file (overwrites current data) |
+| `remove` | Stop and remove the n8n container (`--data` also wipes data) |
 
 ### Kali tooling container
 
 | Command | What it does |
 |---|---|
-| `kali-build` | Build/rebuild the Kali image from `kali/Dockerfile`. |
-| `kali-start` | Create/start the Kali container — builds the image first automatically if it doesn't exist yet. |
-| `kali-stop` | Stop Kali (container preserved). |
-| `kali-restart` | `kali-stop` then `kali-start`. |
-| `kali-shell` | Open a `bash` shell inside the running Kali container. |
-| `kali-logs` | Follow Kali's logs (same as `logs kali`). |
-| `kali-remove` | Remove the Kali container. `kali-workdir/` data is always kept. |
-
-See `docs/kali-tools.md` for what's in the Kali image and how to add more tools.
+| `kali-build` | Build/rebuild the Kali image |
+| `kali-start` | Create/start the Kali container (builds the image if needed) |
+| `kali-stop` | Stop Kali (container preserved) |
+| `kali-restart` | Stop then start |
+| `kali-shell` | Open a bash shell inside Kali |
+| `kali-logs` | Follow Kali's logs (same as `logs kali`) |
+| `kali-remove` | Remove the Kali container (`kali-workdir/` data is kept) |
 
 ### HTTPS / updates / engine
 
 | Command | What it does |
 |---|---|
-| `https off` | Disable HTTPS — n8n goes back to publishing port 5678 directly over plain HTTP. |
-| `https selfsigned [--local-fqdn <name>]` | HTTPS on this machine's hostname (or a custom FQDN) with a self-signed cert generated locally. No internet dependency. |
-| `https letsencrypt --domain <d> --email <e>` | HTTPS with a real Let's Encrypt certificate. Requires the domain's DNS to point at this machine and ports 80/443 reachable from the internet. |
-| `update-kali` | Rebuild the Kali image; recreate the container only if the image actually changed. |
-| `update-caddy` | Pull the latest Caddy image; recreate only if it changed. No-op if HTTPS is off. |
-| `update-all` | Run `update`, `update-kali`, and `update-caddy` in sequence (each still diff-checked). |
-| `engine <docker\|podman>` | Switch the active container engine; persisted to `n8ndeck.env` for next time. |
-| `install-docker` | Install Docker (`docker.io`, `docker-cli`, `docker-buildx`) via `apt`, enable the daemon, and add your user to the `docker` group. |
-| `install-podman` | Install Podman via `apt` and set up a rootless subuid/subgid range for your user (one-time). |
-
-See `docs/https-setup.md` for the full walkthrough of both HTTPS modes.
+| `https <mode>` | `off` \| `selfsigned` \| `letsencrypt` |
+| `update-kali` | Rebuild the Kali image, recreate only if it changed |
+| `update-caddy` | Pull the caddy image, recreate only if it changed |
+| `update-all` | Run `update`, `update-kali`, and `update-caddy` |
+| `engine <docker\|podman>` | Switch the active container engine |
+| `install-docker` | Install Docker via apt |
+| `install-podman` | Install Podman via apt (rootless-ready) |
 
 ### Other
 
 | Command | What it does |
 |---|---|
-| `menu` | Launch the interactive whiptail menu explicitly (same as running with no arguments). |
-| `help` | Show the full command/flag reference. |
+| `menu` | Launch the interactive whiptail menu explicitly |
+| `help` | Show the full reference |
 
----
-
-## Full options reference
+## Options
 
 **`start` / `restart` / `update`**
 
-| Flag | Meaning |
-|---|---|
-| `-l, --lan` | Bind to `0.0.0.0` for LAN access (ignored while an HTTPS mode is active). |
-| `-b, --bind <ip>` | Bind to a specific address instead of `127.0.0.1`. |
-| `--localhost` | Force localhost-only — the default. |
-| `-n, --name <name>` | Container name (default: `n8n`). |
-| `--host-access` | Enable the `host.docker.internal` mapping so n8n can reach the host machine (default: off). |
-| `--no-host-access` | Explicitly disable it (same as the default). |
-| `-t, --tz <timezone>` | Timezone, e.g. `America/New_York`. |
-| `-i, --image-tag <tag>` | n8n image tag (default: `latest`). |
-| `--engine <docker\|podman>` | Use this engine; persisted for next time. |
+```
+-l, --lan               Bind to 0.0.0.0 for LAN access (ignored in https mode)
+-b, --bind <ip>         Bind to a specific address instead of 127.0.0.1
+    --localhost         Force localhost-only — the default
+-n, --name <name>       Container name (default: n8n)
+    --host-access       Enable the host.docker.internal mapping (default: off)
+    --no-host-access    Disable it (same as the default)
+-t, --tz <timezone>     Timezone, e.g. America/New_York
+-i, --image-tag <tag>   n8n image tag (default: latest)
+    --engine <docker|podman>  Use this engine (persisted for next time)
+    --n8n-host <host>   Custom N8N_HOST (HTTP mode only — ignored in https mode)
+    --webhook-url <url> Custom WEBHOOK_URL, e.g. http://mymachine/ (HTTP mode only)
+    --clear-n8n-url     Clear any custom N8N_HOST/WEBHOOK_URL override
+```
 
 **`kali-start` / `kali-restart`**
 
-| Flag | Meaning |
-|---|---|
-| `--kali-host-access` | Let Kali reach the real host machine (default: off). |
-| `--no-kali-host-access` | Explicitly disable it (same as the default). |
+```
+    --kali-host-access     Let Kali reach the real host machine (default: off)
+    --no-kali-host-access  Disable it (same as the default)
+```
 
 **`https`**
 
-```bash
+```
 ./n8ndeck https off
-./n8ndeck https selfsigned [--local-fqdn <name>]     # default: this machine's hostname
+./n8ndeck https selfsigned [--local-fqdn <name>]     (default: this machine's hostname)
 ./n8ndeck https letsencrypt --domain <domain> --email <you@example.com>
 ```
 
-**`remove`**: `-n/--name`, `--data` (also deletes `n8n-data/` — irreversible)
+**`stop` / `status` / `config` / `shell` / `backup` / `kali-*` / `update-*`**
 
-**`restore`**: `--file <path>` (required)
-
-**`logs`**: optional positional target — `n8n` (default), `kali`, or `caddy`
-
-**`stop` / `status` / `config` / `shell` / `backup` / `kali-*` / `update-*`**: `-n, --name <name>` to target a container name other than the default
-
-**Any command**: `-h, --help`
-
-**Environment**: `NO_COLOR=1` disables all colored output (e.g. for logging).
-
----
-
-## Container engine (Docker or Podman)
-
-`n8ndeck` auto-detects whichever engine is installed and persists the
-choice to `n8ndeck.env`, so you don't need to pass `--engine` every
-time. If neither is present, it interactively walks you through
-installing one. Every container operation in the script goes through
-one abstraction layer (`eng`, `engine_run`, `engine_exec`, ...), so the
-exact same commands work identically no matter which engine is active.
-
-Podman's actual advantage over Docker here is **rootless** operation —
-installing it sets up a one-time subuid/subgid range for your user.
-
----
-
-## HTTPS
-
-Three modes, switched at runtime with `./n8ndeck https <mode>` or the
-TUI's "HTTPS / Domain" menu:
-
-- **`off`** (default) — n8n publishes port 5678 directly over plain HTTP.
-- **`selfsigned`** — Caddy fronts n8n with a locally generated,
-  self-signed certificate for this machine's hostname (or a custom FQDN).
-  No internet dependency; browsers will warn once until you accept the cert.
-- **`letsencrypt`** — Caddy obtains and renews a real certificate for a
-  domain you own, via Let's Encrypt. Requires DNS pointing at this
-  machine and ports 80/443 reachable from the internet.
-
-In both non-`off` modes, n8n stops publishing port 5678 directly — only
-Caddy is host-published (ports 80/443), and n8n is reached through it.
-Full walkthrough, including DNS/firewall prerequisites: `docs/https-setup.md`.
-
----
-
-## Backups
-
-`backup` briefly stops n8n for a consistent snapshot, tars `n8n-data/`
-into `backups/` as a timestamped `.tar.gz`, and restarts n8n. If
-`kali-workdir/` has any content, it's backed up too as a separate
-archive. `restore --file <path>` overwrites the current `n8n-data/`
-with a backup's contents — always asks for a typed `yes` confirmation
-from the CLI, or a dialog confirmation from the TUI.
-
----
-
-## Verifying host/Kali reachability
-
-```bash
-docker exec n8n cat /etc/hosts | grep host.docker.internal   # host access, if enabled
-docker exec n8n getent hosts kali                            # kali reachable from n8n
-docker exec kali getent hosts n8n                             # and vice versa
+```
+-n, --name <name>       Target a container name other than the default
 ```
 
-If something isn't behaving as expected, `docs/troubleshooting.md` has a
-log of real issues hit while building and running this stack, with root
-causes and fixes — check there first.
+**`remove`**
 
----
+```
+-n, --name <name>       Target a container name other than the default
+    --data              Also delete the n8n-data/ folder (irreversible)
+```
+
+**`restore`**
+
+```
+    --file <path>       Backup file to restore (required)
+```
+
+**Any command**
+
+```
+-h, --help              Show the full reference
+```
+
+**Environment**
+
+```
+NO_COLOR                Set (to any value) to disable all colored output
+```
 
 ## Examples
 
-```bash
+```
 ./n8ndeck                                     # interactive menu
 ./n8ndeck start                               # localhost only, all defaults
 ./n8ndeck start --host-access                 # also let n8n reach the host
+./n8ndeck start --n8n-host mymachine --webhook-url http://mymachine/  # custom URL, no :5678
 ./n8ndeck kali-start                          # bring up the Kali container
 ./n8ndeck https selfsigned                    # HTTPS on this machine's hostname
 ./n8ndeck https letsencrypt --domain n8n.example.com --email me@example.com
@@ -290,3 +188,90 @@ causes and fixes — check there first.
 ./n8ndeck engine podman
 NO_COLOR=1 ./n8ndeck status                   # disable colors, e.g. for logging
 ```
+
+## HTTPS modes
+
+- **`off`** (default) — plain HTTP, n8n publishes port 5678 directly.
+- **`selfsigned`** — Caddy fronts n8n with a self-signed cert for the
+  machine's hostname/FQDN (or one you supply with `--local-fqdn`). Other
+  machines on the LAN need an `/etc/hosts` entry for that name to resolve
+  it. The browser will warn once; accept it.
+- **`letsencrypt`** — Caddy handles real ACME issuance/renewal for a public
+  `--domain`, provided ports 80/443 are reachable from the internet and DNS
+  already points at this machine.
+
+Switching modes recreates only what's actually needed — n8n and caddy are
+never torn down unless their config actually drifted from what's requested.
+
+## Container engine support
+
+n8ndeck auto-detects Docker or Podman, prefers whichever is already
+installed, and persists the choice in `n8ndeck.env`. It correctly
+identifies distros (Parrot, Kali, and others) that ship a `docker` command
+that's really the `podman-docker` compatibility shim rather than a genuine
+Docker daemon, and treats that the same as native Podman rather than
+mislabeling it.
+
+**Rootless Podman is a first-class target**, not an afterthought — the
+following were found and fixed by actually running n8ndeck end-to-end on a
+rootless Podman box (Parrot Security, Podman 5.4.2, netavark/aardvark-dns):
+
+- Container/image/network existence checks are scoped to their specific
+  object type (`container inspect`, `image inspect`, `network inspect`)
+  rather than Podman's generic `inspect`, which does short-name image
+  matching and would otherwise false-positive once an image with a
+  matching name exists.
+- Data-directory ownership (`n8n-data/`) is checked and fixed from *inside*
+  the container's own UID namespace via `podman unshare`, not with a bare
+  host-side `stat`/`chown` — rootless Podman remaps container UIDs to a
+  subordinate host range, so a host-side check can look "correct" purely by
+  coincidence (e.g. your own host UID happens to be 1000) while the
+  container itself still can't write its data.
+- `backup`/`restore`/`remove --data` route through the same `podman
+  unshare` mechanism, since a plain host user can't read/write/delete files
+  owned by that subordinate UID range directly.
+- `--restart unless-stopped` actually survives reboot/logout: rootless
+  Podman has no persistent root daemon enforcing restart policy, so
+  n8ndeck enables lingering (`loginctl enable-linger`) and the user-level
+  `podman-restart.service` automatically.
+- HTTPS mode on rootless Podman needs `net.ipv4.ip_unprivileged_port_start`
+  lowered before it can bind ports 80/443 at all — n8ndeck detects this and
+  offers to fix it (persistently, via sysctl) before failing outright.
+
+n8n↔Kali container DNS/connectivity and `--host-access` reachability from
+inside n8n to the real host have both been verified live, in both
+directions.
+
+## Verify
+
+```
+docker exec n8n cat /etc/hosts | grep host.docker.internal   # host access
+docker exec n8n node -e "require('dns').lookup('kali',(e,a)=>console.log(e||a))"  # kali reachable
+docker exec kali getent hosts n8n                             # and vice versa (n8n's image has no getent)
+```
+
+(Swap `docker` for `podman` if that's your active engine.)
+
+## Kali tooling image
+
+Deliberately small — a handful of common CLI tools, not a
+`kali-linux-*` metapackage — so the first build is fast:
+
+`nmap`, `curl`, `wget`, `dnsutils`, `netcat-traditional`, `whois`,
+`iputils-ping`, `git`, `python3`, `jq`, `openssh-client`.
+
+No service listens by default — the container is a standing shell target
+(`kali-shell` / reachable from n8n by name on the internal network), not an
+HTTP API. Add more tools by extending `kali/Dockerfile` and running
+`./n8ndeck update-kali`.
+
+## Safety notes
+
+- Every destructive operation (`remove --data`, `restore`) prompts for
+  confirmation unless run non-interactively with the appropriate flags.
+- `start`/`restart`/`https`/updates only recreate a container when its
+  actual config has drifted from what was requested — never a blind
+  teardown.
+- Binding n8n to anything other than `127.0.0.1` without HTTPS prints an
+  explicit warning: make sure owner/user auth is set up inside n8n before
+  exposing it to a LAN.
