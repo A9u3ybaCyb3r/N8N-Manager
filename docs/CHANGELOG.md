@@ -1,0 +1,103 @@
+# n8n-manager changelog
+
+`n8n-manager --version` shows the version you have.
+
+## 3.8.0 — 2026-12-12 · HTTPS guidance, other distros, GitHub
+
+| Area | Change |
+|---|---|
+| HTTPS | After `set protocol https`: explains the browser warning and how to import `ca.crt` (only on your own machines) |
+| Back to HTTP | `set protocol http` shows what you lose (encryption, Secure cookies, registered URLs) and needs confirmation (`y` / `--yes`) |
+| Other distros | Engine install, sqlite3 install and package names for apt, dnf, zypper and pacman |
+| Help | `help`, `commands`, `completion` work before required tools are installed |
+| Git | `.gitignore` (script, docs, tests only); docs for GitHub and moving n8n between machines |
+| Docs | Downgrade steps; example IPs made generic |
+| Tests | 83 checks |
+
+## 3.7.0 — 2026-12-12 · https://hostname and license
+
+| Area | Change |
+|---|---|
+| HTTPS | `set protocol https` explains that `https://parrot` means port 443 and offers to move n8n there (sudo once for rootless Podman); `set protocol http` on 443 offers to move back to 5678 |
+| `license` | Shows `n8n license:info` as a table, and how activation slots work |
+| `license clear` | Runs `n8n license:clear` (only when a license is active) and restarts n8n; recorded in `history` |
+| `reset`, `uninstall` | Offer to release an active license before deleting |
+| Tests | 81 checks |
+
+## 3.6.0 — 2026-12-12 · production address and Microsoft
+
+| Area | Change |
+|---|---|
+| Port 443 | `set port 443` works with rootless Podman: explains and (with sudo, once) allows ports from 443 up; checked again before creating the container |
+| Addresses | Default ports are left out: `https://parrot` instead of `https://parrot:443` |
+| Variables | `N8N_PORT=5678` set explicitly |
+| `public-url` | Public address (tunnel / reverse proxy) for webhooks, OAuth callbacks, emails; sets `N8N_PROXY_HOPS=1`; the access report checks it answers with a publicly trusted certificate |
+| `connectivity` | Tests from inside n8n that it can reach Microsoft (Entra ID, Graph, Defender XDR, Defender for Endpoint, Azure, Log Analytics) or any address, and explains failures |
+| Tests | 73 checks |
+
+## 3.5.0 — 2026-12-12 · modern, safer bash
+
+| Area | Change |
+|---|---|
+| Start checks | Linux + bash ≥ 4.4 required; missing tools listed with the install command (apt/dnf/zypper/pacman); refuses to run under `sudo` when the folder is yours |
+| Safety net | Interrupted or failed backup/restore/move/clean/update no longer leaves n8n stopped or half-written files behind (tested with hang-up and kill) |
+| Errors | Message names the function and line, once; suggests `--debug` |
+| Flags | `--debug` (trace with function:line), `--no-color`, `<command> --help`; flags work anywhere on the line |
+| Typos | Unknown command → "Did you mean" |
+| `history` | Audit log of every change: when, who, what, result; secrets and webhook addresses masked |
+| Robustness | Pipelines that could fail at random under `pipefail` (release list, database check) rewritten; one helper for this machine's IPs instead of 6 copies; `for ((…))` instead of `seq` |
+| Tests | `tests/smoke.sh` — 61 automated checks on a throwaway instance (`--quick`: 15, no container) |
+
+## 3.4.0 — 2026-12-12 · network access in plain words
+
+| Area | Change |
+|---|---|
+| `access [local\|lan\|<IP>]` | Shows who can open n8n, the choices and their consequences; asks before exposing (`--yes` for scripts) |
+| Exposure report | After every access/protocol/port change: who can open it, addresses, what's really listening (checked), encryption, owner account, firewall, VM networking; numbered to-do list with exact commands; verdict *Not exposed* / *Exposed* |
+| `status`, menu | Exposure line; menu 13 = Network access, 18 = All commands |
+| `commands` | Every command incl. clean-up ones |
+| Logs | Containers started by n8n-manager get a short systemd description; the variable-catalog container doesn't write to the journal |
+
+## 3.3.0 — 2026-12-12 · every n8n variable, with defaults
+
+| Area | Change |
+|---|---|
+| `env all [words] [--set]` | Every variable the installed n8n knows (~650 in 3.5.6), with group, default, value now and who set it; search; only-explicit view |
+| `env show NAME` | Default, value now, who set it, how to change it (or why it can't be) |
+| `env running` | Default column |
+| `env set`/`unset` | Show n8n's default; typo check against the full list with "Did you mean" |
+| Completion | All variable names |
+| Fix | Secret detection no longer masks `N8N_SECURE_COOKIE` or `N8N_SKIP_AUTH_ON_OAUTH_CALLBACK` |
+| Fix | Rootful Podman: engine label no longer crashes the script |
+
+## 3.2.0 — 2026-12-12 · n8n variables
+
+| Area | Change |
+|---|---|
+| `env` | List, set (one or several, hidden input for secrets), unset, edit in your editor, show what n8n runs with and where each value comes from; applies at once |
+| Safety | Typo check against the running n8n version; refuses variables that break the setup or that a setting controls; warns before loosening security; secrets masked |
+| Menu | 13 = n8n variables (Setup items renumbered) |
+| Completion | `env` subcommands and variable names |
+
+## 3.1.0 — 2026-12-12 · ease of use
+
+| Area | Change |
+|---|---|
+| Menu | Regrouped into Run · Data · Setup; adds versions, certificate, automatic backups, folder move, help, uninstall; header shows version, data size, free disk, last backup; pick a backup to restore by number |
+| Help | Short overview; `help <command>` gives details and examples; `--version` |
+| Tab completion | `completion install` (bash/zsh): commands, settings, their values, backup files |
+| Backups | Automatic `backup-schedule daily\|weekly` at `backup-time`; alert if one fails; `status` shows last/next backup |
+| Backups | Now include n8n-manager's settings and the HTTPS certificate (not the CA key); restore brings them back (automatic on a new machine, asked otherwise) and re-applies them |
+| Alerts | `alert-url`: ntfy, Slack, Teams, Discord or any webhook, besides the desktop and the journal; test alert on set; shown masked |
+| Uninstall | `uninstall`: container, timers, shortcut, completion; images and folder only when asked (folder: type `DELETE`, final backup first) |
+| Folder | `relocate [folder]`: move the whole folder anywhere, any drive (verified copy); first start asks where to set up |
+| Fix | Containers start in their own systemd scope. Before, n8n started from a terminal or timer job could lose its network when that window/job ended |
+| Fix | The screen-clear in the menu no longer crashes on unknown terminal types |
+| Profile | `set profile production` turns on daily backups |
+
+## 3.0 — 2026-12
+
+Folder layout (`config/`, `data/`, `backups/`, `docs/`), `organize`, versions
+and safe updates (pinning, upgrade path, rollback), HTTPS with a private CA or
+your own certificate, FQDN hostname, Podman default with Docker option,
+production profile, container hardening.
