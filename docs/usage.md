@@ -222,12 +222,12 @@ other things offers to set up in its own folder the same way.
 
 ```bash
 ./n8n-manager relocate                     # suggests places, lists drives, asks
-./n8n-manager relocate ~/n8n-manager       # or name the folder
+./n8n-manager relocate ~/n8n-home       # or name the folder
 ```
 
 | Suggested place | Good for |
 |---|---|
-| `~/n8n-manager` | Simple, out of the Desktop |
+| `~/n8n-home` | Simple, out of the Desktop |
 | `~/.local/share/n8n-manager` | Linux's standard place for an app's data (hidden) |
 | `/opt/n8n-manager` | A server (create it once: `sudo mkdir /opt/n8n-manager && sudo chown $USER: /opt/n8n-manager`) |
 | A folder on another drive | More space; the data drive must be mounted at boot (`/etc/fstab`) |
@@ -544,7 +544,8 @@ changes one and applies it right away (n8n is recreated if needed — your data 
 
 Both work the same way with this script; **Podman is the default**. Switch any time
 with `./n8n-manager set engine docker` (or `podman`): the container moves, your data
-stays. (On this machine `docker` is Podman's compatibility command, so only Podman is available.)
+stays. If the engine you name isn't installed, the script offers to install it (`apt`, `dnf`, `zypper` or `pacman`; asks for sudo). After installing Docker, log out and back in once so your user can use it.
+Some distros ship a `docker` command that is really Podman; the script detects that and treats it as Podman.
 
 | | Podman (default) | Docker |
 |---|---|---|
@@ -939,9 +940,9 @@ git remote add origin git@github.com:<you>/n8n-manager.git
 git push -u origin main
 
 # on another machine
-git clone git@github.com:<you>/n8n-manager.git ~/n8n-manager
-cd ~/n8n-manager && ./n8n-manager            # fresh, empty n8n
-ln -s ~/n8n-manager/n8n-manager ~/.local/bin/n8n-manager
+git clone git@github.com:<you>/n8n-manager.git ~/n8n-home
+cd ~/n8n-home && ./n8n-manager            # fresh, empty n8n
+ln -s ~/n8n-home/n8n-manager ~/.local/bin/n8n-manager
 
 # later: get script updates (your data is untouched)
 git pull

@@ -20,7 +20,7 @@
 # ─────────────────────────────────────────────────────────────────────
 # shellcheck shell=bash
 set -Eeuo pipefail
-readonly MANAGER_VERSION="3.8.0"   # see docs/CHANGELOG.md
+readonly MANAGER_VERSION="3.8.1"   # see docs/CHANGELOG.md
 
 # Linux and bash 4.4+ only (associative arrays, ${x,,}, safe empty-array expansion)
 if (( BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 4) )); then
@@ -71,8 +71,14 @@ set_layout() {
 set_layout
 UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 
-CONTAINER="${N8N_MANAGER_CONTAINER:-n8n}"   # override only used for testing
-UNIT="n8n-manager"; UNIT_ENV=""   # timer names; test copies get their own names and container
+CONTAINER="${N8N_MANAGER_CONTAINER:-}"
+# A second n8n on the same machine gets its own container name, kept in config/container-name
+if [ -z "$CONTAINER" ] && [ -f "$CONF_DIR/container-name" ]; then
+  CONTAINER="$(head -n1 "$CONF_DIR/container-name" 2>/dev/null || true)"
+  [[ "$CONTAINER" =~ ^[a-z0-9][a-z0-9_.-]{0,40}$ ]] || CONTAINER=""
+fi
+CONTAINER="${CONTAINER:-n8n}"
+UNIT="n8n-manager"; UNIT_ENV=""   # timer names: one set per container name
 if [ "$CONTAINER" != n8n ]; then UNIT="n8n-manager-$CONTAINER"; UNIT_ENV=$'\nEnvironment=N8N_MANAGER_CONTAINER='"$CONTAINER"; fi
 IMAGE_REPO="docker.n8n.io/n8nio/n8n"
 APP_PORT=5678                  # port n8n listens on inside the container
@@ -80,6 +86,9 @@ NODE_UID=1000                  # the "node" user n8n runs as inside the image
 SETTINGS=(ENGINE N8N_VERSION ACCESS PORT HOSTNAME PROTOCOL TLS_CERT TLS_KEY PUBLIC_URL TIMEZONE KEEP_BACKUPS KEEP_EXECUTIONS_DAYS KEEP_EXECUTIONS TABLES_MAX_MB DISK_ALERT_PERCENT BACKUP_SCHEDULE BACKUP_TIME ALERT_URL DATA_DIR BACKUP_DIR TELEMETRY SAVE_SUCCESS RUN_TIMEOUT MAX_CONCURRENT PUBLIC_API SSRF_PROTECTION LOG_FILE LOG_FORMAT LOG_LEVEL PROXY NO_PROXY CA_CERT)
 
 ASSUME_YES="false"
+DOCKER_NO_ACCESS=false       # the user declined the docker group: n8n can't be started by n8n-manager yet
+ORIG_ARGS=()               # the command line as typed (re-run after the docker group is added)
+declare -A WIZ=()          # setup options given as flags: engine access port protocol backup-schedule
 
 # ── Output ───────────────────────────────────────────────────────────
 if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
@@ -352,19 +361,48 @@ ROOTLESS="false"
 OWNER_UID="$NODE_UID"      # host UID that must own n8n-data
 ENGINE_LABEL=""
 
+engine_installed() { case "$1" in docker) real_docker ;; podman) has_podman ;; *) return 1 ;; esac; }
+
+# Docker Engine from Docker's own repository (Fedora, RHEL and clones ship no "docker" package)
+install_docker_dnf() {
+  local id="" repo
+  id="$(. /etc/os-release 2>/dev/null; echo "${ID:-}")"
+  case "$id" in
+    fedora) repo=fedora ;;
+    rhel) repo=rhel ;;
+    centos|rocky|almalinux|ol) repo=centos ;;
+    *) die "Don't know Docker's repository for '$id'. Install Docker Engine from docs.docker.com/engine/install, or choose Podman." ;;
+  esac
+  local url="https://download.docker.com/linux/$repo/docker-ce.repo"
+  sudo dnf install -y dnf-plugins-core || return 1
+  # dnf5 (Fedora 41+) uses "addrepo"; dnf4 uses "--add-repo"
+  sudo dnf config-manager addrepo --from-repofile="$url" 2>/dev/null \
+    || sudo dnf config-manager --add-repo "$url" || return 1
+  sudo dnf install -y docker-ce docker-ce-cli containerd.io && sudo systemctl enable --now docker
+}
+
+# install_engine [docker|podman] — no argument: ask which one. Called when neither
+# engine is installed, or when "set engine" names one that isn't.
 install_engine() {
-  local pm; pm="$(pkg_family)"
-  [ "$pm" != unknown ] || die "Neither Podman nor Docker is installed. Install Podman (recommended) with your package manager, then run this again."
-  is_tty || die "Neither Podman nor Docker is installed. Run ./n8n-manager in a terminal to install one."
-  echo "No container engine found. Which one should I install?"
-  echo "  1) Podman — default and recommended: no root daemon, n8n runs as your user"
-  echo "  2) Docker — runs a root daemon; its published ports bypass ufw/firewalld rules"
-  local pick; read -r -p "Choose 1 or 2 [1]: " pick
+  local want="${1:-}" pm; pm="$(pkg_family)"
+  [ "$pm" != unknown ] || die "${want:-Podman or Docker} can't be installed automatically on this system. Install it with your package manager, then run this again."
+  local pick
+  if [ -n "$want" ]; then
+    is_tty || [ "$ASSUME_YES" = true ] || die "Run ./n8n-manager in a terminal (or pass --yes) to install $want."
+    case "$want" in podman) pick=1 ;; docker) pick=2 ;; *) die "Unknown engine: $want" ;; esac
+    step "Installing $want with $pm (asks for sudo)"
+  else
+    is_tty || die "Neither Podman nor Docker is installed. Run ./n8n-manager in a terminal to install one."
+    echo "No container engine found. Which one should I install?"
+    echo "  1) Podman — default and recommended: no root daemon, n8n runs as your user"
+    echo "  2) Docker — runs a root daemon; its published ports bypass ufw/firewalld rules"
+    read -r -p "Choose 1 or 2 [1]: " pick
+  fi
   case "${pick:-1}:$pm" in
     1:apt) sudo apt-get update && sudo apt-get install -y podman passt uidmap ;;
     1:dnf) sudo dnf install -y podman passt shadow-utils ;;
     2:apt) sudo apt-get update && sudo apt-get install -y docker.io && sudo systemctl enable --now docker ;;
-    2:dnf) die "On Fedora/RHEL, install Docker Engine from Docker's own repository (docs.docker.com/engine/install), or choose Podman (option 1, the system default there)." ;;
+    2:dnf) install_docker_dnf ;;
     1:zypper) sudo zypper install -y podman passt ;;
     2:zypper) sudo zypper install -y docker && sudo systemctl enable --now docker ;;
     1:pacman) sudo pacman -S --needed --noconfirm podman passt ;;
@@ -376,10 +414,42 @@ install_engine() {
       || sudo usermod --add-subuids 100000-165535 --add-subgids 100000-165535 "$USER"
     CFG_ENGINE="podman"
   else
-    sudo usermod -aG docker "$USER"
     CFG_ENGINE="docker"; save_config
-    die "Docker installed. Log out and back in (so your user can use Docker), then run ./n8n-manager again."
+    docker_user_access || DOCKER_NO_ACCESS=true
   fi
+}
+
+# Docker's socket belongs to the "docker" group. Offer to add the user, so docker (and n8n-manager)
+# works without sudo. Returns 0 when the user can use Docker, 1 when they said no.
+docker_user_access() {
+  (( EUID != 0 )) || return 0
+  if ! systemctl is-active --quiet docker 2>/dev/null && command -v systemctl >/dev/null 2>&1; then
+    step "Starting the Docker service (asks for sudo)"; sudo systemctl enable --now docker || true
+  fi
+  docker info >/dev/null 2>&1 && return 0
+  if ! getent group docker | grep -qE "[:,]${USER}(,|$)"; then
+    echo
+    echo "  Docker needs permission for your user. Without it, every docker command needs sudo,"
+    echo "  and n8n-manager can't start or manage n8n for you."
+    echo "  Granting it adds $USER to the 'docker' group — note that this group is root-equivalent."
+    ask_yes "Let $USER run Docker without sudo?" || return 1
+    sudo usermod -aG docker "$USER" || return 1
+  fi
+  docker_new_group_session
+}
+
+# A freshly added "docker" group only reaches new login sessions. Re-run this command
+# inside the group with `sg` so the user doesn't have to log out first.
+docker_new_group_session() {
+  local _
+  for _ in 1 2 3 4 5 6 7 8 9 10; do systemctl is-active --quiet docker 2>/dev/null && break; sleep 1; done
+  docker info >/dev/null 2>&1 && return 0
+  if [ -z "${N8N_MANAGER_REEXEC:-}" ] && command -v sg >/dev/null 2>&1; then
+    step "Activating Docker access for your user (no need to log out)"
+    export N8N_MANAGER_REEXEC=1 N8N_MANAGER_ENGINE_CHOICE=docker
+    exec sg docker -c "$(printf '%q ' "$SCRIPT_PATH" ${ORIG_ARGS[@]+"${ORIG_ARGS[@]}"})"
+  fi
+  die "Docker installed. Log out and back in (so your user can use Docker), then run ./n8n-manager again."
 }
 
 # Picks the engine once and remembers it. If both are installed, the one
@@ -1610,7 +1680,7 @@ pick_backup() {
 cmd_restore() {
   lock
   local file="${1:-}"
-  [ -n "$file" ] || file="$(pick_backup)"
+  [ -n "$file" ] || file="$(pick_backup)" || exit 1   # pick_backup already said why
   [ -f "$file" ] || die "Backup not found: $file"
   local listing; listing="$(tar -tzf "$file" 2>/dev/null)" || die "$file isn't a readable backup archive."
   if grep -qE '^/|(^|/)\.\.(/|$)' <<< "$listing"; then die "$file contains unsafe paths — refusing to restore it."; fi
@@ -2471,12 +2541,17 @@ cmd_set() {
     ask "Expose n8n's web page to your network?" || { info "Nothing changed — n8n stays $(access_label)."; return 0; }
   fi
   lock
-  if [ "$name" = "ENGINE" ] && [ "$val" != "$CFG_ENGINE" ] && [ -n "$CFG_ENGINE" ]; then
-    if command -v "$CFG_ENGINE" >/dev/null 2>&1 && exists; then
+  if [ "$name" = "ENGINE" ]; then
+    if ! engine_installed "$val"; then
+      ask "$val isn't installed on this machine. Install it now?" || { info "Nothing changed — n8n stays on ${CFG_ENGINE:-its current engine}."; return 0; }
+    fi
+    if [ "$val" != "$CFG_ENGINE" ] && [ -n "$CFG_ENGINE" ] && command -v "$CFG_ENGINE" >/dev/null 2>&1 && exists; then
       step "Removing the n8n container from $CFG_ENGINE (data is kept)"
       stop_container; remove_container
     fi
-    CFG_ENGINE="$val"; save_config; select_engine
+    CFG_ENGINE="$val"; save_config
+    engine_installed "$val" || install_engine "$val"
+    select_engine
   else
     printf -v "CFG_$name" '%s' "$val"; save_config
   fi
@@ -2605,7 +2680,14 @@ default_home() {
     ! -name "$(basename -- "$SCRIPT_PATH")" ! -name config ! -name data ! -name backups ! -name docs ! -name .state ! -name README.md \
     ! -name n8n-manager.env ! -name n8n-extra.env ! -name n8n-tls ! -name n8n-data ! -name .n8n-manager.lock ! -name .n8n-manager.versions \
     -print -quit 2>/dev/null)"
-  if [ -z "$other" ] || [ "$(basename -- "$SCRIPT_DIR")" = n8n-manager ]; then echo "$SCRIPT_DIR"; else echo "$SCRIPT_DIR/n8n-manager"; fi
+  # Already inside a folder called n8n-home (or n8n-manager, the old default name): use it as it is
+  case "$(basename -- "$SCRIPT_DIR")" in n8n-home|n8n-manager) echo "$SCRIPT_DIR"; return ;; esac
+  # Script alone in its folder: that folder is the home. Otherwise: an n8n-home beside the script's folder
+  # (script in ~/Desktop/N8N-Manager → ~/Desktop/n8n-home), so n8n's data never lands among source files.
+  local parent; parent="$(dirname -- "$SCRIPT_DIR")"
+  if [ -z "$other" ]; then echo "$SCRIPT_DIR"
+  elif [ "$parent" = / ]; then echo "$SCRIPT_DIR/n8n-home"
+  else echo "$parent/n8n-home"; fi
 }
 
 cmd_organize() {
@@ -2658,7 +2740,8 @@ cmd_organize() {
 
   lock
   local was_running="false"
-  if [ -n "$CFG_ENGINE" ] && exists && running; then was_running="true"; stop_container; fi
+  # Only stop n8n if its data is inside what moves (data moved elsewhere by `move`/adoption stays put)
+  if [ -n "$CFG_ENGINE" ] && [ -z "$CFG_DATA_DIR" ] && exists && running; then was_running="true"; stop_container; fi
   ORG_DONE=()
   [ "$in_place" = true ] || { mkdir -p -- "$stage" || die "Can't create $(dirname -- "$stage"). Create the folder first: sudo mkdir -p '$target' && sudo chown $USER: '$target'"; chmod 700 "$stage"; }
   local e; for e in "${plan[@]}"; do org_mv "${e%%|*}" "${e#*|}"; done
@@ -2705,9 +2788,9 @@ cmd_organize() {
 
 # Places offered when no folder is given
 suggest_homes() {
-  echo "$HOME/n8n-manager|your home folder — simple, out of the way of the Desktop"
-  echo "${XDG_DATA_HOME:-$HOME/.local/share}/n8n-manager|Linux's standard place for an app's data (hidden folder)"
-  echo "/opt/n8n-manager|system-wide; good on a server (needs sudo once to create)"
+  echo "$HOME/n8n-home|your home folder — simple, out of the way of the Desktop"
+  echo "${XDG_DATA_HOME:-$HOME/.local/share}/n8n-home|Linux's standard place for an app's data (hidden folder)"
+  echo "/opt/n8n-home|system-wide; good on a server (needs sudo once to create)"
 }
 
 # Checks a destination folder for the whole n8n-manager folder; dies with a reason
@@ -2838,27 +2921,77 @@ cmd_relocate() {
 
 # A first install in a folder full of other things would scatter n8n-manager's
 # folders among them: offer to set up in its own folder instead.
+# Arrow-key menu: menu_select LABEL… -- DESCRIPTION…   → index of the choice in MENU_PICK.
+# ↑/↓ or k/j move, Enter chooses, 1-9 jump, q cancels (returns 1).
+MENU_PICK=0
+HOME_ASKED=false
+WIZ_CMD=""
+WIZ_ADOPT=false
+WIZ_NEW_NAME=""
+FOUND_ENGINE=""; FOUND_STATE=""; FOUND_VERSION=""; FOUND_DATA=""; FOUND_TYPE=""; FOUND_PORT=""; FOUND_HOSTIP=""; FOUND_ENV=""
+menu_select() {
+  local -a labels=() descs=(); local a
+  while [ $# -gt 0 ] && [ "$1" != -- ]; do labels+=("$1"); shift; done
+  shift; descs=("$@")
+  local n=${#labels[@]} idx=0 i key rest first=true w=0
+  for i in "${!labels[@]}"; do (( ${#labels[$i]} > w )) && w=${#labels[$i]}; done
+  printf '\e[?25l'; trap 'printf "\e[?25h"' RETURN
+  while true; do
+    $first || printf '\e[%dA' "$n"; first=false
+    for i in "${!labels[@]}"; do
+      if [ "$i" = "$idx" ]; then printf '\r\e[2K  %s❯ %s%s %s  %s%s\n' "$C" "${B}" "$(printf '%-*s' "$w" "${labels[$i]}")" "${N}" "${D}${descs[$i]:-}" "${N}"
+      else printf '\r\e[2K    %s  %s%s\n' "$(printf '%-*s' "$w" "${labels[$i]}")" "${D}${descs[$i]:-}" "${N}"; fi
+    done
+    IFS= read -rsn1 key || return 1
+    case "$key" in
+      $'\e') rest=""; IFS= read -rsn2 -t 0.1 rest || true
+              case "$rest" in '[A') idx=$(( (idx + n - 1) % n )) ;; '[B') idx=$(( (idx + 1) % n )) ;; esac ;;
+      k) idx=$(( (idx + n - 1) % n )) ;;
+      j) idx=$(( (idx + 1) % n )) ;;
+      [1-9]) (( key <= n )) && idx=$(( key - 1 )) ;;
+      q|Q) return 1 ;;
+      '') MENU_PICK=$idx; return 0 ;;
+    esac
+  done
+}
+
 first_run_home() {
-  [ "$LAYOUT" = folder ] && [ ! -e "$CONFIG_FILE" ] && [ ! -e "$DATA_DIR" ] || return 0
+  # "Fresh" was decided when this command started, before the engine step saved any settings
+  [ "$LAYOUT" = folder ] && { [ -n "${N8N_MANAGER_FRESH:-}" ] || [ ! -e "$CONFIG_FILE" ]; } && [ ! -e "$DEFAULT_DATA_DIR" ] || return 0
   local home; home="$(default_home)"
   [ "$home" != "$SCRIPT_DIR" ] || return 0
   if is_tty; then
-    echo "First setup. n8n-manager keeps everything (settings, n8n's data, backups) in one folder."
-    local rows=("$(cells 'Folder' 'Why')") line
-    rows+=("$(cells "$(tildify "$home")" 'next to this script (default)')")
-    while IFS= read -r line; do rows+=("$(cells "$(tildify "${line%%|*}")" "${line#*|}")"); done < <(suggest_homes)
-    rows+=("$(cells 'here' "this folder, $(tildify "$SCRIPT_DIR"), among the other files")")
-    table "Suggested places" "${rows[@]}"
-    local where; read -r -p "Folder [$(tildify "$home")]: " where || return 0
-    where="${where:-$home}"
+    HOME_ASKED=true
+    echo "n8n-manager keeps everything — settings, n8n's data, backups — in one folder (an \"n8n-home\")."
+    echo "${D}Use ↑/↓ (or the number keys) and Enter.${N}"
+    echo
+    # Choices: "path|why". The last two are special: here = among this script's files, custom = type a path.
+    local parent; parent="$(dirname -- "$SCRIPT_DIR")"
+    local -a vals=() descs=() labels=()
+    local v d line seen=" "
+    add_home() { case "$seen" in *"|$1|"*) return ;; esac; seen+="|$1|"; vals+=("$1"); labels+=("$(tildify "$1")"); descs+=("$2"); }
+    if [ "$home" = "$parent/n8n-home" ]; then add_home "$home" "in $(tildify "$parent"), beside the folder holding this script (default)"
+    else add_home "$home" "default"; fi
+    while IFS= read -r line; do add_home "${line%%|*}" "${line#*|}"; done < <(suggest_homes)
+    vals+=("here");   labels+=("here");           descs+=("this folder, $(tildify "$SCRIPT_DIR"), among the other files")
+    vals+=("custom"); labels+=("Write your own path..."); descs+=("type any folder")
+    menu_select "${labels[@]}" -- "${descs[@]}" || return 0
+    local where="${vals[$MENU_PICK]}"
     [ "$where" != here ] || return 0
+    if [ "$where" = custom ]; then
+      read -r -e -p "Folder path (Enter = $(tildify "$home")): " where || return 0
+      where="${where:-$home}"
+    fi
     case "$where" in "~") where="$HOME" ;; "~/"*) where="$HOME/${where#\~/}" ;; esac
     where="$(realpath -m -- "$where")"
-    if [ -e "$where" ] && [ -n "$(ls -A "$where" 2>/dev/null)" ] && [ "$where" != "$SCRIPT_DIR/n8n-manager" ]; then
+    if [ -e "$where" ] && [ -n "$(ls -A "$where" 2>/dev/null)" ] && [ "$where" != "$SCRIPT_DIR/n8n-home" ]; then
       die "$where isn't empty. Run again and pick a new or empty folder."
     fi
     [ ! -d "$where" ] || [ -n "$(ls -A "$where")" ] || rmdir -- "$where"
-    ASSUME_YES="true" ORG_THEN="$1" cmd_organize "$where"
+    # cmd_organize re-runs the script from its new home: carry the wizard along (no banner, no engine question again)
+    local k; N8N_MANAGER_WIZ=""; for k in "${!WIZ[@]}"; do N8N_MANAGER_WIZ+="$k=${WIZ[$k]}"$'\n'; done
+    export N8N_MANAGER_WIZ N8N_MANAGER_WIZ_RESUME=1 N8N_MANAGER_FRESH=""
+    ASSUME_YES="true" ORG_THEN="${WIZ_CMD:-$1}" cmd_organize "$where"
   else
     warn "Setting up in $(tildify "$SCRIPT_DIR") next to other files. Tip: keep n8n-manager in its own folder (e.g. $(tildify "$home")/)."
   fi
@@ -3349,7 +3482,7 @@ env_show() {
 }
 
 # ── Tab completion ───────────────────────────────────────────────────
-ALL_COMMANDS="start stop restart status access connectivity license logs version update cert backup backups restore storage clean move organize relocate remove uninstall reset set env history check help commands completion"
+ALL_COMMANDS="setup start stop restart status access connectivity license logs version update cert backup backups restore storage clean move organize relocate remove uninstall reset set env history check help commands completion"
 
 completion_values() {   # values offered after: set <setting>
   case "$1" in
@@ -3372,7 +3505,7 @@ cmd_completion() {
   esac
   local keys; keys="$(printf '%s ' "${!SETTING_NAME[@]}") profile"
   local values="" k
-  for k in ${!SETTING_NAME[@]} profile; do values+="    $k) w=\"$(completion_values "$k")\" ;;"$'\n'; done
+  for k in "${!SETTING_NAME[@]}" profile; do values+="    $k) w=\"$(completion_values "$k")\" ;;"$'\n'; done
   if [ "$shell" = zsh ]; then
     echo '(( $+functions[compdef] )) || { autoload -Uz compinit && compinit -u; }'
     echo 'autoload -U +X bashcompinit && bashcompinit'
@@ -3690,6 +3823,7 @@ cmd_help() {
   echo
   table "Run n8n" \
     "$(cells 'Command' 'What it does')" \
+    "$(cells setup 'Guided setup: pick Podman or Docker (installed for you), choose settings, install n8n')" \
     "$(cells start 'Start n8n (sets it up the first time; applies changed settings)')" \
     "$(cells 'stop · restart' 'Stop / restart n8n')" \
     "$(cells status 'Is it running, where to open it, backups, what uses space')" \
@@ -3729,6 +3863,7 @@ cmd_help() {
 help_topic() {
   local t="$1" what="" ex=()
   case "$t" in
+    setup)    what="Guided setup, three steps: choose Podman or Docker (installs it if missing; Podman is recommended), choose settings (who can open n8n, port, HTTPS, backups), then install and start n8n. Asks questions in a terminal; with flags or --yes it runs without asking."; ex=("n8n-manager setup" "n8n-manager setup --engine docker" "n8n-manager setup --engine docker --access lan --port 5680 --protocol https --backup-schedule daily --yes") ;;
     start)    what="Starts n8n. The first time it downloads n8n, pins the current stable version and creates the container. Also applies changed settings (recreating the container; data is kept)."; ex=("n8n-manager start") ;;
     stop)     what="Stops n8n (running workflows get up to 30 s). It stays stopped after a reboot until you start it."; ex=("n8n-manager stop") ;;
     restart)  what="Stops and starts n8n."; ex=("n8n-manager restart") ;;
@@ -3877,13 +4012,417 @@ migrate_legacy() {
 }
 
 # ── Main ─────────────────────────────────────────────────────────────
+# ── Guided setup: n8n-manager setup ──────────────────────────────────
+# Interactive by default (engine → settings → install). Every question can be
+# answered up front with a flag, and --yes skips the questions:
+#   n8n-manager setup --engine docker --access lan --port 5680 --protocol https --backup-schedule daily --yes
+ask_yes() {   # like ask, but Enter means yes
+  [ "$ASSUME_YES" = "true" ] && return 0
+  is_tty || return 1
+  local a; read -r -p "$1 [Y/n] " a || return 1
+  case "$a" in n|N|no|NO) return 1 ;; *) return 0 ;; esac
+}
+
+engine_status() {
+  case "$1" in
+    docker) if real_docker; then echo "installed: Docker $(docker --version 2>/dev/null | awk '{print $3}' | tr -d ,)"; else echo "not installed"; fi ;;
+    podman) if has_podman; then echo "installed: Podman $(podman --version 2>/dev/null | awk '{print $3}')"; else echo "not installed"; fi ;;
+  esac
+}
+
+# Every n8n container on this machine, whatever its name: "engine|name|state|data folder"
+scan_existing_n8n() {
+  local e line n img
+  for e in docker podman; do
+    engine_installed "$e" || continue
+    while IFS='|' read -r n img; do
+      [[ "$img" == *n8nio/n8n* ]] || continue
+      printf '%s|%s|%s|%s\n' "$e" "$n" \
+        "$("$e" container inspect --format '{{.State.Status}}' "$n" 2>/dev/null || echo unknown)" \
+        "$("$e" container inspect --format '{{range .Mounts}}{{if eq .Destination "/home/node/.n8n"}}{{.Source}}{{end}}{{end}}' "$n" 2>/dev/null || true)"
+    done < <("$e" ps -a --format '{{.Names}}|{{.Image}}' 2>/dev/null || true)
+  done
+}
+
+engine_mark() {
+  if engine_installed "$1"; then echo "${G}✔${N} $(engine_status "$1" | sed 's/^installed: //')"; else echo "${R}✘${N} not installed"; fi
+}
+
+setup_banner() {
+  local w=58 l1 l2 bar; printf -v bar '%*s' "$w" ''; bar="${bar// /═}"
+  l1="  n8n-manager $MANAGER_VERSION  -  run n8n with Podman or Docker"
+  l2="  guided setup: install, configure and start n8n"
+  echo
+  echo "${C}${B}  ╔${bar}╗${N}"
+  printf '%s  ║%s%s%*s%s║%s\n' "${C}${B}" "${N}${B}" "$l1" $(( w - ${#l1} )) '' "${C}${B}" "${N}"
+  printf '%s  ║%s%s%*s%s║%s\n' "${C}${B}" "${N}${D}" "$l2" $(( w - ${#l2} )) '' "${C}${B}" "${N}"
+  echo "${C}${B}  ╚${bar}╝${N}"
+  echo
+  echo "  ${D}1 Container software  ›  2 Where n8n lives  ›  3 Settings  ›  4 Install${N}"
+}
+
+# True when this machine has no n8n yet (no database, no container under either engine)
+needs_setup() {
+  [ -f "$DB_FILE" ] && return 1
+  local e; for e in docker podman; do
+    if engine_installed "$e" && "$e" container inspect "$CONTAINER" >/dev/null 2>&1; then return 1; fi
+  done
+  return 0
+}
+
+# Rootless Podman maps your user to a range of IDs listed in /etc/subuid; without it images fail to unpack.
+podman_prepare() {
+  (( EUID != 0 )) || return 0
+  grep -q "^${USER}:" /etc/subuid 2>/dev/null && return 0
+  warn "Podman needs a range of user IDs for your account (/etc/subuid has none for $USER)."
+  if ask_yes "Add it now (sudo usermod --add-subuids/--add-subgids)?"; then
+    sudo usermod --add-subuids 100000-165535 --add-subgids 100000-165535 "$USER" \
+      && { podman system migrate >/dev/null 2>&1 || true; } || warn "Couldn't add the ID range — Podman may fail to pull n8n."
+  fi
+}
+
+EXISTING=""
+# Step 1, first half: what is on this machine — container software, and any n8n that already exists.
+setup_show_check() {
+  echo
+  echo "${B}Step 1 of 4 — What is on this machine${N}"
+  echo "n8n runs in a container, so this machine needs Podman or Docker. Checking what you have..."
+  echo
+  local pm; pm="$(pkg_family)"
+  local via="$pm"; [ "$pm" != unknown ] || via="your package manager"
+  local -a rows=("$(cells 'What' 'Status' 'Details')"
+                 "$(cells Podman "$(engine_mark podman)" "install with $via")"
+                 "$(cells Docker "$(engine_mark docker)" "install with $via")")
+  EXISTING="$(scan_existing_n8n)"
+  if [ -z "$EXISTING" ]; then rows+=("$(cells 'Existing n8n' "${G}✔${N} none found" 'this will be a fresh install')")
+  else
+    local first=true e name state data
+    while IFS='|' read -r e name state data; do
+      rows+=("$(cells "$($first && echo 'Existing n8n')" "${Y}!${N} found: $name ($e, $state)" "data: $(tildify "${data:-in a Docker volume}")")"); first=false
+    done <<< "$EXISTING"
+  fi
+  [ ! -d "$DEFAULT_DATA_DIR" ] || [ -z "$(ls -A "$DEFAULT_DATA_DIR" 2>/dev/null)" ] \
+    || rows+=("$(cells '' "${Y}!${N} data in this folder" "$(tildify "$DEFAULT_DATA_DIR")")")
+  table "" "${rows[@]}"
+}
+
+setup_choose_engine() {
+  local choice="${WIZ[engine]:-${N8N_MANAGER_ENGINE_CHOICE:-}}"
+  if [ -n "$choice" ]; then
+    [[ "$choice" =~ ^(docker|podman)$ ]] || die "--engine must be podman or docker (got '$choice')."
+  elif is_tty && [ "$ASSUME_YES" != true ]; then
+    local def=1 pi=false di=false pick
+    has_podman && pi=true; real_docker && di=true
+    if $di && ! $pi; then def=2
+    elif $di && $pi && { [ "$CFG_ENGINE" = docker ] || docker container inspect "$CONTAINER" >/dev/null 2>&1; }; then def=2; fi
+    echo
+    echo "  ${B}1) Podman${N}  ${G}← recommended${N}"
+    echo "     Runs n8n as your own user, with no root daemon. If n8n were ever compromised,"
+    echo "     the attacker gets only your unprivileged account, and your firewall rules still apply."
+    echo "  ${B}2) Docker${N}"
+    echo "     The most widely used. Runs through a root daemon: ports it publishes bypass"
+    echo "     ufw/firewalld, and the docker group is root-equivalent."
+    echo
+    while true; do
+      read -r -p "Choose 1 or 2 [$def]: " pick || die "No answer — setup cancelled."
+      case "${pick:-$def}" in 1|podman|Podman) choice=podman; break ;; 2|docker|Docker) choice=docker; break ;; *) echo "  Please type 1 or 2." ;; esac
+    done
+  fi
+  if [ -n "$choice" ]; then
+    if ! engine_installed "$choice"; then
+      if is_tty && [ "$ASSUME_YES" != true ]; then
+        ask_yes "$choice isn't installed. Install it now (asks for sudo)?" || die "n8n needs a container engine — nothing was installed."
+      fi
+      install_engine "$choice"
+    fi
+    [ "$choice" != podman ] || podman_prepare
+    if [ "$choice" = docker ] && [ "$DOCKER_NO_ACCESS" != true ]; then docker_user_access || DOCKER_NO_ACCESS=true; fi
+    CFG_ENGINE="$choice"; save_config
+  fi
+  if [ "$DOCKER_NO_ACCESS" = true ]; then ENGINE_LABEL="Docker (needs sudo until $USER is in the docker group)"; else select_engine; fi
+}
+
+setup_choose_settings() {
+  local v
+  echo
+  echo "${B}Step 3 of 4 — Settings${N}   (Enter keeps the [default]; change anything later with ./n8n-manager set)"
+  if [ -z "${WIZ[access]:-}" ]; then
+    echo
+    echo "  Who should be able to open n8n?"
+    echo "    1) Only this machine — safest, open it at http://localhost"
+    echo "    2) Other computers on my network (LAN)"
+    while true; do
+      read -r -p "  Choose 1 or 2 [1]: " v || die "No answer — setup cancelled."
+      case "${v:-1}" in 1|local) WIZ[access]=local; break ;; 2|lan) WIZ[access]=lan; break ;; *) echo "    Please type 1 or 2." ;; esac
+    done
+  fi
+  if [ -z "${WIZ[port]:-}" ]; then
+    while true; do
+      local dp; dp="$(next_free_port "$CFG_PORT")"
+      read -r -p "  Port for n8n's web page [${dp}]: " v || die "No answer — setup cancelled."
+      v="${v:-$dp}"
+      if ! valid PORT "$v"; then echo "    Use a number from 1 to 65535."; continue; fi
+      if [ "$v" != "$CFG_PORT" ] && [ -n "$(ss -Hltn "sport = :$v" 2>/dev/null)" ]; then echo "    Port $v is already in use — pick another."; continue; fi
+      WIZ[port]="$v"; break
+    done
+  fi
+  if [ -z "${WIZ[protocol]:-}" ]; then
+    echo
+    echo "  HTTPS encrypts what you type and store in n8n. n8n-manager makes the certificate;"
+    echo "  your browser warns once until you trust it. Plain HTTP is fine if only this machine connects."
+    if ask "  Use HTTPS?"; then WIZ[protocol]=https; else WIZ[protocol]=http; fi
+  fi
+  if [ -z "${WIZ[backup-schedule]:-}" ]; then
+    echo
+    echo "  Everything n8n stores (workflows, credentials, history) lives in one folder. Automatic backups protect it."
+    echo "    1) Daily ${G}(recommended)${N}   2) Weekly   3) No automatic backups"
+    while true; do
+      read -r -p "  Choose 1, 2 or 3 [1]: " v || die "No answer — setup cancelled."
+      case "${v:-1}" in 1|daily) WIZ[backup-schedule]=daily; break ;; 2|weekly) WIZ[backup-schedule]=weekly; break ;; 3|off|no) WIZ[backup-schedule]=off; break ;; *) echo "    Please type 1, 2 or 3." ;; esac
+    done
+  fi
+}
+
+setup_summary() {
+  echo
+  echo "${B}Step 4 of 4 — Install n8n${N}"
+  local who="this machine only"; [ "${WIZ[access]:-$CFG_ACCESS}" = local ] || who="the network (${WIZ[access]:-$CFG_ACCESS})"
+  table "" \
+    "$(cells 'Setting' 'Value')" \
+    "$(cells 'Engine' "$ENGINE_LABEL")" \
+    "$(cells 'Reachable from' "$who")" \
+    "$(cells 'Port' "${WIZ[port]:-$CFG_PORT}")" \
+    "$(cells 'Encryption' "${WIZ[protocol]:-$CFG_PROTOCOL}")" \
+    "$(cells 'Automatic backups' "${WIZ[backup-schedule]:-$CFG_BACKUP_SCHEDULE}")" \
+    "$(cells 'Folder' "$(tildify "$SCRIPT_DIR")")"
+}
+
+setup_apply() {   # saves the chosen settings through `set`, so every check and confirmation of `set` still applies
+  local k v yes
+  for k in protocol access port backup-schedule; do
+    v="${WIZ[$k]:-}"; [ -n "$v" ] || continue
+    valid "$(tr 'a-z-' 'A-Z_' <<< "$k")" "$v" || die "'$v' isn't a valid value for --$k."
+    if [ "$DOCKER_NO_ACCESS" = true ]; then   # engine isn't usable yet, so `set` can't run: save directly (values checked above)
+      printf -v "CFG_$(tr 'a-z-' 'A-Z_' <<< "$k")" '%s' "$v"; save_config; continue
+    fi
+    yes=""
+    # Choices made in the wizard were already confirmed; HTTPS keeps its own questions (port 443, browser warning)
+    if [ "$ASSUME_YES" = true ] || [ "$k" != protocol ]; then yes="--yes"; fi
+    if [ "$k" = protocol ] && [ "$v" = https ]; then   # keeps its own questions and explanations
+      "$SCRIPT_PATH" set "$k" "$v" ${yes:+$yes} || die "Couldn't apply $k=$v."
+    else
+      "$SCRIPT_PATH" set "$k" "$v" ${yes:+$yes} >/dev/null || die "Couldn't apply $k=$v."
+      info "$k = $v"
+    fi
+  done
+  load_config
+}
+
+# ── An n8n that already exists on this machine ───────────────────────
+# Facts about the container named $CONTAINER in engine $1; returns 1 if there is none.
+container_facts() {
+  local e="$1" id ports
+  engine_installed "$e" && "$e" container inspect "$CONTAINER" >/dev/null 2>&1 || return 1
+  _cf() { "$e" container inspect --format "$1" "$CONTAINER" 2>/dev/null || true; }
+  FOUND_ENGINE="$e"
+  FOUND_STATE="$(_cf '{{.State.Status}}')"
+  id="$(_cf '{{.Image}}')"
+  FOUND_VERSION="$("$e" image inspect --format '{{index .Config.Labels "org.opencontainers.image.version"}}' "$id" 2>/dev/null || true)"
+  FOUND_DATA="$(_cf '{{range .Mounts}}{{if eq .Destination "/home/node/.n8n"}}{{.Source}}{{end}}{{end}}')"
+  FOUND_TYPE="$(_cf '{{range .Mounts}}{{if eq .Destination "/home/node/.n8n"}}{{.Type}}{{end}}{{end}}')"
+  ports="$(_cf '{{json .HostConfig.PortBindings}}')"
+  FOUND_PORT="$(grep -o '"5678/tcp":\[[^]]*\]' <<< "$ports" | grep -o '"HostPort":"[0-9]*"' | head -1 | grep -o '[0-9]\+' || true)"
+  FOUND_HOSTIP="$(grep -o '"5678/tcp":\[[^]]*\]' <<< "$ports" | grep -o '"HostIp":"[^"]*"' | head -1 | sed 's/.*:"\(.*\)"/\1/' || true)"
+  # Variables someone set on that container beyond the image's own (names only)
+  FOUND_ENV="$(comm -23 \
+    <("$e" container inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$CONTAINER" 2>/dev/null | cut -d= -f1 | sort -u) \
+    <("$e" image inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$id" 2>/dev/null | cut -d= -f1 | sort -u) | grep . | tr '\n' ' ' || true)"
+  return 0
+}
+
+# Is there an n8n container of that name that is NOT the one this folder manages?
+foreign_n8n() {
+  local e; for e in docker podman; do
+    if container_facts "$e" && [ "$FOUND_DATA" != "$DATA_DIR" ]; then return 0; fi
+  done
+  return 1
+}
+
+foreign_n8n_refuse() {   # non-interactive: never replace somebody's container
+  die "A container named '$CONTAINER' already exists ($FOUND_ENGINE, data in ${FOUND_DATA:-a volume}) and isn't managed from this folder — starting would replace it. Run ./n8n-manager in a terminal to adopt it or set up a separate n8n, or use another name: N8N_MANAGER_CONTAINER=<name> ./n8n-manager start"
+}
+
+next_free_name() {   # n8n-2, n8n-3, …
+  local i=2 e taken=false
+  for e in docker podman; do engine_installed "$e" && "$e" container inspect n8n >/dev/null 2>&1 && taken=true; done
+  $taken || { echo n8n; return; }
+  while true; do
+    taken=false
+    for e in docker podman; do
+      engine_installed "$e" && "$e" container inspect "n8n-$i" >/dev/null 2>&1 && taken=true
+    done
+    $taken || { echo "n8n-$i"; return; }
+    i=$((i + 1))
+  done
+}
+
+next_free_port() {   # first port from $1 up that nothing listens on
+  local p="$1"
+  while [ -n "$(ss -Hltn "sport = :$p" 2>/dev/null)" ]; do p=$((p + 1)); done
+  echo "$p"
+}
+
+set_container_name() {
+  CONTAINER="$1"; export N8N_MANAGER_CONTAINER="$1"
+  UNIT="n8n-manager"; UNIT_ENV=""
+  if [ "$CONTAINER" != n8n ]; then UNIT="n8n-manager-$CONTAINER"; UNIT_ENV=$'\nEnvironment=N8N_MANAGER_CONTAINER='"$CONTAINER"; fi
+}
+
+# An n8n that already exists comes first. Returns 0 = adopted it (engine ready), 2 = set up a separate n8n, 1 = cancel.
+setup_existing_first() {
+  local -a ex=(); local line
+  while IFS= read -r line; do [ -z "$line" ] || ex+=("$line"); done <<< "$EXISTING"
+  echo
+  echo "${B}An n8n is already installed here — working with it comes first.${N}"
+  echo "  Starting a new n8n under the same name would replace it, so choose what to do:"
+  echo
+  local -a labels=() descs=() e name state data
+  for line in "${ex[@]}"; do
+    IFS='|' read -r e name state data <<< "$line"
+    labels+=("Manage $name"); descs+=("keep its data, workflows and credentials ($e, $state); recreated after a backup")
+  done
+  labels+=("Set up a separate n8n"); descs+=("new container name, own data folder and port; the existing n8n is not touched")
+  labels+=("Cancel"); descs+=("change nothing")
+  while true; do
+    menu_select "${labels[@]}" -- "${descs[@]}" || return 1
+    if [ "$MENU_PICK" -lt "${#ex[@]}" ]; then
+      IFS='|' read -r e name state data <<< "${ex[$MENU_PICK]}"
+      CONTAINER="$name"
+      container_facts "$e" || { warn "Couldn't read $name."; continue; }
+      if setup_adopt; then
+        set_container_name "$name"
+        if [ "$name" != n8n ]; then export N8N_MANAGER_NEW_NAME="$name"; fi
+        return 0
+      fi
+      continue   # couldn't adopt that one: back to the choices
+    elif [ "$MENU_PICK" -eq "${#ex[@]}" ]; then return 2
+    else return 1; fi
+  done
+}
+
+setup_adopt() {
+  if [ "$FOUND_TYPE" != bind ] || [ -z "$FOUND_DATA" ] || [ ! -d "$FOUND_DATA" ]; then
+    warn "That n8n keeps its data in a volume, not in a folder n8n-manager can manage. Choose \"separate\" or cancel."
+    return 1
+  fi
+  valid DATA_DIR "$FOUND_DATA" || { warn "Its data folder ($FOUND_DATA) has ':' or ',' in the path, which n8n-manager can't use."; return 1; }
+  echo
+  echo "  ${B}Adopting $CONTAINER${N}: n8n-manager will recreate the container with the same data folder"
+  echo "  (${B}$(tildify "$FOUND_DATA")${N}), version ${B}${FOUND_VERSION:-the same image}${N} and port ${B}${FOUND_PORT:-5678}${N}."
+  if [ -n "${FOUND_ENV// /}" ]; then
+    warn "These variables are set on the old container and will NOT carry over: ${FOUND_ENV}"
+    echo "  If n8n needs them (for example N8N_ENCRYPTION_KEY), add them afterwards with: ./n8n-manager env set NAME value"
+  fi
+  echo "  A backup of the data is made first."
+  ask_yes "Adopt it?" || return 1
+  CFG_ENGINE="$FOUND_ENGINE"
+  CFG_DATA_DIR="$FOUND_DATA"
+  [ -z "$FOUND_PORT" ] || CFG_PORT="$FOUND_PORT"
+  if [ "$FOUND_HOSTIP" = 127.0.0.1 ]; then CFG_ACCESS=local; elif [ -n "$FOUND_PORT" ]; then CFG_ACCESS=lan; fi
+  [[ ! "$FOUND_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || CFG_N8N_VERSION="$FOUND_VERSION"
+  WIZ[port]="$CFG_PORT"; WIZ[access]="$CFG_ACCESS"
+  WIZ_ADOPT=true; export N8N_MANAGER_ADOPT=1   # the folder move re-runs the script: keep this across it
+  save_config; apply_paths; select_engine
+}
+
+setup_separate() {
+  local name def; def="$(next_free_name)"
+  echo
+  while true; do
+    read -r -p "  Name for the new container [$def]: " name || return 1
+    name="${name:-$def}"
+    if ! [[ "$name" =~ ^[a-z0-9][a-z0-9_.-]{0,40}$ ]]; then echo "    Use lowercase letters, digits, '-', '_' or '.'."; continue; fi
+    local e taken=false
+    for e in docker podman; do engine_installed "$e" && "$e" container inspect "$name" >/dev/null 2>&1 && taken=true; done
+    if $taken; then echo "    A container called '$name' exists too — pick another name."; continue; fi
+    break
+  done
+  set_container_name "$name"
+  if [ "$name" != n8n ]; then WIZ_NEW_NAME="$name"; export N8N_MANAGER_NEW_NAME="$name"; fi
+  info "The new n8n will be the container \"$name\"; your existing one is left alone."
+}
+
+# Returns 1 when the user decides not to install.
+setup_wizard() {
+  local interactive=false; if is_tty && [ "$ASSUME_YES" != true ]; then interactive=true; fi
+  local resume="${N8N_MANAGER_WIZ_RESUME:-}"
+  # 1. Container software: check, choose, install. (Re-run after the folder was chosen: already done.)
+  local adopted=false rc
+  if [ -n "$resume" ]; then select_engine
+  else
+    if $interactive; then setup_banner; setup_show_check; fi
+    # An existing n8n is the priority: manage it, or choose to set up a separate one
+    if $interactive && [ -n "${N8N_MANAGER_FRESH:-}" ] && [ -n "$EXISTING" ]; then
+      rc=0; setup_existing_first || rc=$?
+      case "$rc" in
+        0) adopted=true; echo; echo "  ${G}✔${N} Using $ENGINE_LABEL — the engine your existing n8n already runs on." ;;
+        2) ;;
+        *) info "Nothing changed."; return 1 ;;
+      esac
+    fi
+    if ! $adopted; then
+      setup_choose_engine
+      if $interactive && [ -n "$EXISTING" ]; then setup_separate || { info "Nothing changed."; return 1; }
+      elif [ -n "${N8N_MANAGER_FRESH:-}" ] && foreign_n8n; then foreign_n8n_refuse; fi
+    fi
+  fi
+  # 2. Where n8n lives
+  if $interactive && [ -z "$resume" ]; then
+    echo
+    echo "${B}Step 2 of 4 — Where n8n lives${N}"
+    WIZ_CMD=setup first_run_home setup
+    $HOME_ASKED || echo "  n8n-manager's folder: ${B}$(tildify "$SCRIPT_DIR")${N} — settings, data and backups stay in it."
+  elif $interactive; then
+    echo; echo "${B}Step 2 of 4 — Where n8n lives${N}"; echo "  ${G}✔${N} $(tildify "$SCRIPT_DIR")"
+  fi
+  if $interactive; then
+    setup_choose_settings
+    setup_summary
+    ask_yes "Install and start n8n with these settings?" || { info "Nothing installed. Run ./n8n-manager setup whenever you're ready."; return 1; }
+  fi
+  setup_apply
+  if [ -n "${N8N_MANAGER_NEW_NAME:-}" ]; then
+    mkdir -p -- "$CONF_DIR"; printf '%s\n' "$N8N_MANAGER_NEW_NAME" > "$CONF_DIR/container-name"
+  fi
+  if $WIZ_ADOPT || [ -n "${N8N_MANAGER_ADOPT:-}" ]; then
+    step "Backing up the existing n8n's data before touching it"
+    "$SCRIPT_PATH" backup </dev/null || die "The backup failed, so the existing n8n was left untouched. Fix that first (see ./n8n-manager backup)."
+  fi
+  if [ "$DOCKER_NO_ACCESS" = true ]; then
+    echo
+    warn "Your settings are saved, but n8n is not started: Docker needs sudo until $USER is in the docker group."
+    echo "  To finish, either:"
+    echo "    ${B}sudo usermod -aG docker $USER${N}   then log out and back in, and run ${B}./n8n-manager start${N}"
+    echo "    ${B}./n8n-manager set engine podman${N}  to use Podman instead (no sudo needed)"
+    return 1
+  fi
+  return 0
+}
+
+cmd_setup() { :; }   # routed in main: runs setup_wizard, then starts n8n
+
 main() {
   local args=() a want_help=false
-  for a in "$@"; do
+  ORIG_ARGS=("$@")
+  while [[ $# -gt 0 ]]; do
+    a="$1"; shift
     case "$a" in
       -y|--yes) ASSUME_YES="true" ;;
       --debug|--no-color) ;;            # handled at the top
       -h|--help) want_help=true ;;
+      --engine|--access|--port|--protocol|--backup-schedule)
+        [[ $# -gt 0 ]] || die "$a needs a value."; WIZ["${a#--}"]="$1"; shift ;;
+      --engine=*|--access=*|--port=*|--protocol=*|--backup-schedule=*) a="${a#--}"; WIZ["${a%%=*}"]="${a#*=}" ;;
       *) args+=("$a") ;;
     esac
   done
@@ -3922,8 +4461,28 @@ main() {
   case "$cmd" in
     set) if [ $# -eq 0 ]; then show_settings; return 0; fi ;;
   esac
-  if [ "$cmd" = start ] || [ "$cmd" = menu ]; then first_run_home "$cmd"; fi
-  select_engine
+  if [ "${#WIZ[@]}" -gt 0 ] && [ "$cmd" != start ] && [ "$cmd" != setup ]; then
+    die "--engine, --access, --port, --protocol and --backup-schedule go with setup or start (to change an installed n8n use: n8n-manager set <setting> <value>)."
+  fi
+  # Remember (across the re-runs the wizard does) that this machine had nothing when we began
+  if [ -z "${N8N_MANAGER_FRESH+x}" ]; then
+    if [ ! -e "$CONFIG_FILE" ] && [ ! -e "$DATA_DIR" ]; then export N8N_MANAGER_FRESH=1; else export N8N_MANAGER_FRESH=""; fi
+  fi
+  if [ -n "${N8N_MANAGER_WIZ:-}" ]; then   # flags carried over from the run that moved the folder
+    local wl; while IFS= read -r wl; do [ -z "$wl" ] || [ -n "${WIZ[${wl%%=*}]:-}" ] || WIZ["${wl%%=*}"]="${wl#*=}"; done <<< "$N8N_MANAGER_WIZ"
+    unset N8N_MANAGER_WIZ
+  fi
+  # Guided setup: asked for (setup), or the first run of start/menu in a terminal on a machine with no n8n yet.
+  # Flags (--engine …) or --yes make it non-interactive.
+  if [ "$cmd" = setup ] || { { [ "$cmd" = start ] || [ "$cmd" = menu ]; } && is_tty && [ "$ASSUME_YES" != true ] && { needs_setup || [ -n "${N8N_MANAGER_FRESH:-}" ]; }; } \
+     || { [ "$cmd" = start ] && [ "${#WIZ[@]}" -gt 0 ]; }; then
+    setup_wizard || return 0
+    cmd=start
+  else
+    if [ "$cmd" = start ] && [ -n "${N8N_MANAGER_FRESH:-}" ] && foreign_n8n; then foreign_n8n_refuse; fi
+    if [ "$cmd" = start ] || [ "$cmd" = menu ]; then first_run_home "$cmd"; fi
+    select_engine
+  fi
   if [ "$LEGACY_TIMER" = "true" ]; then ensure_disk_watch; fi
   if exists && running; then RUNNING_AT_START=true; fi
   if [ "$LAYOUT" = legacy ] && [ "$cmd" != organize ] && [ "$cmd" != check ]; then
@@ -3932,6 +4491,7 @@ main() {
 
   case "$cmd" in
     start)    cmd_start ;;
+    setup)    cmd_start ;;
     stop)     cmd_stop ;;
     restart)  cmd_restart ;;
     status)   cmd_status ;;

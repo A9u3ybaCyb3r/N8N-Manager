@@ -4,7 +4,8 @@ Runs **n8n** (Community Edition) on this machine with **Podman** (default) or
 Docker, and looks after its data, backups, versions and HTTPS.
 
 ```bash
-./n8n-manager                 # menu
+./n8n-manager                 # first run: guided setup (pick Podman or Docker, settings, install); afterwards: menu
+./n8n-manager setup --engine docker --access local --port 5678 --yes   # same, no questions
 ./n8n-manager status          # is it running, where to open it, last backup, what uses space
 ./n8n-manager help            # every command · help <command> for details
 n8n-manager completion install   # Tab completion (bash/zsh)
@@ -13,9 +14,9 @@ n8n-manager completion install   # Tab completion (bash/zsh)
 ## Get it on another machine
 
 ```bash
-git clone git@github.com:<you>/n8n-manager.git ~/n8n-manager
-cd ~/n8n-manager && ./n8n-manager
-ln -s ~/n8n-manager/n8n-manager ~/.local/bin/n8n-manager   # run it from anywhere
+git clone git@github.com:<you>/n8n-manager.git ~/n8n-home
+cd ~/n8n-home && ./n8n-manager
+ln -s ~/n8n-home/n8n-manager ~/.local/bin/n8n-manager   # run it from anywhere
 ```
 
 Linux only (bash ≥ 4.4): Debian, Ubuntu, Parrot, Kali, Fedora, RHEL, openSUSE, Arch.
@@ -44,3 +45,7 @@ and keys.
 Outside this folder: the n8n image (Podman storage, `./n8n-manager clean images`)
 the hourly check and automatic backups (`~/.config/systemd/user/n8n-manager-*`), and the
 `~/.local/bin/n8n-manager` shortcut. `./n8n-manager uninstall` removes them.
+
+## License
+
+[MIT](LICENSE)

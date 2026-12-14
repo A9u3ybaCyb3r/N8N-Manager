@@ -2,6 +2,24 @@
 
 `n8n-manager --version` shows the version you have.
 
+## 3.8.1 — 2026-12-13 · Docker install, restore fix, MIT license
+
+| Area | Change |
+|---|---|
+| Folder name | The suggested install folder is now `n8n-home` (`~/n8n-home`, `~/.local/share/n8n-home`, `/opt/n8n-home`) and the first-run question is "Where should n8n live?". Folders already named `n8n-manager` keep working |
+| Existing n8n first | Step 1 shows what is on the machine: Podman and Docker (installed or not) **and every n8n container found** (any name) with its data folder. If one exists it comes first: the menu offers **Manage <name>** (adopt its data folder, version and port under its own container name; recreated after a backup; variables set on the old container are listed because they don't carry over), **Set up a separate n8n**, or cancel. Adopting skips the engine question (it uses the engine that n8n runs on). `start --yes` refuses to replace a container it doesn't manage |
+| Setup order | Banner, then **a check of the software on this machine** (Podman and Docker: installed or not), then choosing and installing the engine, **then** the folder question, then settings and install (4 steps). The folder move carries the wizard on, so nothing is asked twice |
+| Folder picker | The first-run folder question is an arrow-key menu (↑/↓, number keys, Enter). The default is an `n8n-home` **beside the script's folder** (script in `~/Desktop/N8N-Manager` → `~/Desktop/n8n-home`); other choices: `~/n8n-home`, the XDG data folder, `/opt/n8n-home`, here, and last **Write your own path...** (Tab completes) |
+| Guided setup | New `setup` command, also the first run of `./n8n-manager` / `start` in a terminal: 1) choose Podman (recommended) or Docker — shown even when one is installed, 2) installs the one you pick, 3) asks who can open n8n, port, HTTPS, backups, then installs and starts n8n |
+| Flags | `setup --engine podman\|docker --access --port --protocol --backup-schedule`; with `--yes` nothing is asked |
+| Docker permission | Offers to add your user to the `docker` group (root-equivalent) and continues without a re-login via `sg`; if you decline, settings are saved, n8n is not started, and it says Docker then needs sudo |
+| Podman | Offers to add the missing `/etc/subuid` range |
+| `set engine` | Naming an engine that isn't installed now offers to install **that** engine (before, it silently fell back to the other one) |
+| Docker install | Fedora/RHEL/Rocky/Alma install Docker Engine from Docker's own repository (before: instructions only) |
+| `restore` | With no backups and no terminal it now ends with one clear message instead of "Unexpected error" |
+| Tests | `SMOKE_ENGINE=docker tests/smoke.sh` runs the suite on Docker (default Podman) |
+| License | MIT (`LICENSE`) |
+
 ## 3.8.0 — 2026-12-12 · HTTPS guidance, other distros, GitHub
 
 | Area | Change |
