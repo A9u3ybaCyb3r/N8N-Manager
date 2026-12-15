@@ -30,6 +30,8 @@ cd ~/n8n-home
 | Tab completion (bash/zsh) | `n8n-manager completion install` — then Tab completes commands, settings, values and backup files |
 | Folder somewhere else | `n8n-manager relocate` (§6) |
 
+> Want to see exactly what the script runs, or do it without the script? [manual-install.md](manual-install.md) lists every command.
+
 > Older installs (and the earlier `n8ndeck`) kept these files loose next to the
 > script. They keep working, with a reminder, until you run `./n8n-manager organize`,
 > which moves them into this layout (§6).

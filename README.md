@@ -50,7 +50,7 @@ stay on each machine (`.gitignore`). Moving n8n itself: `backup` → copy → `r
 | `data/` | Everything n8n stores: workflows, credentials, history, data tables | via `./n8n-manager backup` |
 | `backups/` | Backups of `data/` and the settings (`archive/` = retired v1 files); automatic: `set backup-schedule daily` | copy them off this disk |
 | `tests/smoke.sh` | Automated tests — run after changing the script (`--quick` for a 5-second check; `SMOKE_ENGINE=docker tests/smoke.sh` to test with Docker) | — |
-| `docs/` | [usage.md](docs/usage.md) (user guide), [how-it-works.md](docs/how-it-works.md), [assessment.md](docs/assessment.md), [CHANGELOG.md](docs/CHANGELOG.md) | — |
+| `docs/` | [usage.md](docs/usage.md) (user guide), [manual-install.md](docs/manual-install.md) (everything by hand, no script), [how-it-works.md](docs/how-it-works.md), [assessment.md](docs/assessment.md), [CHANGELOG.md](docs/CHANGELOG.md) | — |
 | `.state/` | Lock file and cached version list — nothing to edit | no |
 | `.gitignore` | Keeps `config/`, `data/`, `backups/`, `.state/` out of git | — |
 
