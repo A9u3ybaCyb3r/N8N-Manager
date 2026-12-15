@@ -39,24 +39,34 @@ write `MOVED.txt` so the stale copy can't start n8n against old data. Symlinks o
 
 ## 1. Picking the container engine
 
-Chosen once, saved as `ENGINE` in `config/n8n-manager.env`, re-checked every run.
+In the guided setup **you choose** (`pick_engine`); the choice is saved as `ENGINE` in `config/n8n-manager.env`
+and re-checked every run.
 
-| Situation | Engine used |
+| Situation | What setup does |
 |---|---|
-| A saved choice that is still installed | That one |
-| Only Podman installed | Podman |
-| Only real Docker installed | Docker |
-| Both installed | Whichever already holds the `n8n` container; otherwise **Podman** (the default) |
-| Neither installed | Offers to install Podman (default) or Docker — `apt` (Debian/Ubuntu/Parrot/Kali), `dnf` (Fedora/RHEL/Rocky: Podman; Docker CE from Docker's repo), `zypper` (openSUSE) or `pacman` (Arch) |
-| `docker` is the **podman-docker** shim (as on this machine) | Counted as Podman — it *is* Podman |
+| One engine installed and able to run | Asks "Use Docker to run n8n?" — Enter accepts; `n` opens the list |
+| Two installed, or the single one was refused | An arrow-key list; each engine shows *ready*, *can't run here: reason*, *needs permission* (Docker group) or *not installed* |
+| Neither installed | The same list; picking one offers to install it — `apt` (Debian/Ubuntu/Parrot/Kali), `dnf` (Fedora/RHEL/Rocky: Podman; Docker CE from Docker's repo), `zypper` (openSUSE) or `pacman` |
+| `--engine X` given (no terminal) | Used if it can run; otherwise refused with the reason |
+| No saved engine and no wizard (e.g. a plain `start`) | The first of [engine holding the container, Podman, Docker] that really can run; if none can, each reason is printed |
+| `docker` is the **podman-docker** shim | Counted as Podman — it *is* Podman |
 
-Checks before use:
+`engine_check ENGINE` is the one test behind all of this. It returns *ready*, *not installed*, *can't run* (with the
+reason in `ENGINE_WHY` and the fix in `ENGINE_FIX`) or *Docker needs the group permission*:
 
 | Engine | Check | If it fails |
 |---|---|---|
-| Docker | `docker info` works | Says whether the service is down or your user lacks permission |
-| Docker | not rootless Docker | Unsupported — use Podman |
-| Podman | version ≥ 4.3 | Needed for `--userns keep-id:uid=…` |
+| Docker | `docker info` works | Service down → can't run; service up but no permission → setup offers `usermod -aG docker` (if declined, setup continues and says `sudo` is then needed) |
+| Docker | not rootless Docker | Refused — unsupported, use Podman |
+| Podman | version ≥ 4.3 | Refused — needed for `--userns keep-id:uid=…` |
+| Podman | an ID range for your user in `/etc/subuid` and `/etc/subgid` | Refused — images can't be unpacked; setup offers the `usermod --add-subuids` fix |
+| Podman | `podman info` works | Refused |
+
+Switching (`set engine`, `--engine`, the start menu's *Switch container software*) runs `ensure_engine_usable`
+**before** anything is removed: it offers to install or fix the engine and refuses, changing nothing, if it still
+can't run. (An earlier version removed the running container first and checked afterwards.)
+
+A cancelled setup removes any settings file it created (`WIZ_FRESH_CONFIG` / `WIZ_DONE`), so the next run starts clean.
 
 Every engine call goes through one function (`eng`), which also closes the
 script's lock file descriptor so Podman's long-lived `conmon` process can't
@@ -308,8 +318,8 @@ Equivalent commands (Podman; for Docker replace `podman` with `docker`):
 | Shell inside n8n | `podman exec -it n8n sh` |
 | Where is the data mounted from? | `podman inspect n8n --format '{{range .Mounts}}{{.Source}}{{end}}'` |
 | n8n's environment | `podman exec n8n printenv \| grep N8N_` |
-| Size per table in the database | `sqlite3 -readonly ~/Desktop/n8n-manager/data/database.sqlite "SELECT m.tbl_name, SUM(d.pgsize) FROM dbstat d JOIN sqlite_master m ON m.name = d.name GROUP BY 1 ORDER BY 2 DESC LIMIT 10;"` |
-| List data tables | `sqlite3 -readonly ~/Desktop/n8n-manager/data/database.sqlite "SELECT id, name FROM data_table;"` |
+| Size per table in the database | `sqlite3 -readonly ~/n8n-home/data/database.sqlite "SELECT m.tbl_name, SUM(d.pgsize) FROM dbstat d JOIN sqlite_master m ON m.name = d.name GROUP BY 1 ORDER BY 2 DESC LIMIT 10;"` |
+| List data tables | `sqlite3 -readonly ~/n8n-home/data/database.sqlite "SELECT id, name FROM data_table;"` |
 | Engine disk usage | `podman system df` |
 | Images | `podman images` |
 | Disk alert timer | `systemctl --user status n8n-manager-diskcheck.timer` |

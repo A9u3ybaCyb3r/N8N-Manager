@@ -3,10 +3,10 @@
 `n8n-manager` runs **n8n** on this machine with **Podman** or **Docker** and looks
 after its data: where it's stored, how big it is, backups, and freeing up space.
 
-Everything it uses lives in **one folder**, `~/Desktop/n8n-manager/`:
+Everything it uses lives in **one folder**, `~/n8n-home/` (or wherever setup put it — you choose in step 2):
 
 ```
-n8n-manager/
+n8n-home/
 ├── n8n-manager        the script — the only thing you run
 ├── README.md          what's where, quick start
 ├── config/            n8n-manager.env (settings), n8n-extra.env (optional), tls/ (HTTPS)
@@ -17,7 +17,7 @@ n8n-manager/
 ```
 
 ```bash
-cd ~/Desktop/n8n-manager
+cd ~/n8n-home
 ./n8n-manager                 # menu
 ./n8n-manager help            # overview, as tables
 ./n8n-manager help backup     # one command in detail, with examples
@@ -26,7 +26,7 @@ cd ~/Desktop/n8n-manager
 
 | Make it easier | How |
 |---|---|
-| Run it from anywhere | `ln -s ~/Desktop/n8n-manager/n8n-manager ~/.local/bin/n8n-manager` (done on this machine) |
+| Run it from anywhere | It already finds your n8n from any folder (§1, "Running it from anywhere"). For a plain `n8n-manager` command: `ln -s ~/n8n-home/n8n-manager ~/.local/bin/n8n-manager` |
 | Tab completion (bash/zsh) | `n8n-manager completion install` — then Tab completes commands, settings, values and backup files |
 | Folder somewhere else | `n8n-manager relocate` (§6) |
 
@@ -40,11 +40,45 @@ cd ~/Desktop/n8n-manager
 
 | Step | Command | What happens |
 |---|---|---|
-| 1 | `./n8n-manager start` | Picks Podman or Docker, downloads n8n the first time (~1.5 GB), starts it |
-| 2 | open **http://parrot:5678** (or http://localhost:5678) | n8n's editor — create your account on first visit |
+| 1 | `./n8n-manager` | The guided setup (below) on a first run; the manager menu afterwards |
+| 2 | open **http://localhost:5678** (the setup prints the address) | n8n's editor — create your account on first visit |
 | 3 | `./n8n-manager status` | Is it running, where to open it, what uses space |
 
 n8n starts again by itself after a reboot.
+
+### The guided setup
+
+It has four steps, each with a header such as `Step 2 of 4 ● ● ○ ○ Where n8n lives`.
+Pick with **↑ ↓** and **Enter**; **Enter** also keeps the `[default]` shown; **Esc** goes back;
+**`q`** at any question (or Ctrl+C) cancels — a cancelled setup leaves nothing behind.
+
+1. **Container software.** Shows what is installed (Podman, Docker) and whether an n8n already
+   exists. If one does, it comes first: *Manage* it (adopt: same data, version, port and container
+   network, after a backup), *set up a separate n8n*, or cancel. Then you choose the engine: with one
+   engine found it asks "Use Docker to run n8n?"; with several, or if you answer `n`, a list shows
+   each as *ready*, *can't run here: reason* or *not installed* (setup offers to install or fix it).
+   An engine that can't run containers is refused — see §10 "Podman or Docker".
+   Docker needs your user in the `docker` group: setup offers to add it; if you decline it continues
+   and tells you that n8n then needs `sudo` until you are in the group.
+2. **Where n8n lives.** The one folder for settings, data and backups. The default is `~/Desktop/n8n-home`
+   (or your own path); choose with the arrow keys.
+3. **Settings.** Four questions, each an arrow-key menu with a short explanation per choice: who can open n8n
+   (this machine / your network), the port (typed; the next free one is suggested), HTTPS, automatic backups.
+4. **Review and install.** A table of your choices with what each means; nothing is installed until you confirm.
+   When adopting an existing n8n the table shows what is kept (data folder, workflows, version, port, container
+   network) and what is not carried over.
+
+Without a terminal, give the answers as flags:
+`./n8n-manager setup --engine docker --access local --port 5678 --protocol http --backup-schedule daily --yes`.
+
+### Running it from anywhere
+
+Every folder that manages an n8n is remembered in `~/.config/n8n-manager/homes`. In any other folder,
+`./n8n-manager` first shows what is installed — for each n8n whether it is running and answering, **the address to visit it at**, its version, **where
+its data is stored (and how big it is)** and which folder manages it — then a short menu: *Manage* the existing n8n,
+*Switch* to the other engine (greyed out in words when it can't run here), *Install a separate n8n*, *Quit* — and a command such as `status`, `backup` or `stop` is handed to the folder that
+manages the n8n ("→ this folder doesn't manage an n8n; using the one in …"). With several, you pick.
+`setup`, `organize` and `relocate` always act on the folder you are in.
 
 ---
 
@@ -100,28 +134,29 @@ n8n starts again by itself after a reboot.
 
 ## 3. The menu
 
-`./n8n-manager` with no command opens a numbered menu:
+`./n8n-manager` (in a folder that manages an n8n) opens the manager menu. Move with **↑ ↓** (or `j`/`k`, or a
+number), **Enter** chooses, **Esc** goes back (on the first screen it quits; n8n keeps running). Every menu has a header
+row (`Action | What it does`) and a hint line saying what Esc does, and each area has a one-line explanation.
+Above every menu a table shows n8n at a glance: whether it is running and its address, the software and folder, who can
+open it and whether it is encrypted, where the data is stored and how big it is, the age of the last backup and the free
+disk (red when the disk is almost full).
 
-| # | Run | # | Data | # | Setup |
-|---|---|---|---|---|---|
-| 1 | Start | 6 | Back up now | 12 | Settings |
-| 2 | Stop | 7 | Backups & restore (pick one by number) | 13 | Network access (local / LAN) |
-| 3 | Restart | 8 | Automatic backups (daily / weekly / off / time) | 14 | n8n variables (env) |
-| 4 | Status | 9 | Storage & free up space | 15 | Versions & update |
-| 5 | Logs | 10 | Move data to another drive | 16 | HTTPS certificate |
-| | | 11 | Delete all n8n data | 17 | Move n8n-manager's folder |
-| | | | | 18 | All commands (help) |
-| 0 | Quit | | | 19 | Uninstall |
+| Area | What you can do there |
+|---|---|
+| **Run n8n** | Start / Stop (the entry changes with the state), Restart, Status, Logs |
+| **Network & encryption** | Only this machine · Everyone on my network (LAN) · One network address; HTTP / HTTPS; port; public address; network report. A ✔ marks what is set now |
+| **Data & backups** | Back up now · Backups & restore (pick one from a list) · Automatic backups (daily / weekly / off / time) · Storage & free up space · Move data to another drive |
+| **Settings** | Change a setting (help card, choice lists, checked values) · Show all settings · n8n variables · Versions & update · Production profile (asks first) |
+| **Setup & maintenance** | Guided setup again · HTTPS certificate · Move n8n-manager's folder · All commands · Uninstall · Delete all n8n data (each asks first) |
+| **How this works** | A short guide in plain English |
 
-The top shows n8n-manager's version, whether n8n is running and its address, whether it's exposed to your network,
-the folder, data size, free disk space and the age of the last backup — with a
-red line when the disk is almost full.
+Nothing changes until you confirm an action; anything that deletes data says so and asks first.
 
 ---
 
 ## 4. Where your data is stored
 
-Everything n8n saves is in **one folder**: `~/Desktop/n8n-manager/data`
+Everything n8n saves is in **one folder**: `~/n8n-home/data`
 (inside the container n8n sees it as `/home/node/.n8n`). Check it any time with
 `./n8n-manager storage`.
 
@@ -141,10 +176,10 @@ Outside that folder (not your data):
 
 | What | Where | Size |
 |---|---|---|
-| Backups | `~/Desktop/n8n-manager/backups` | small; newest 7 kept |
+| Backups | `~/n8n-home/backups` | small; newest 7 kept |
 | The n8n program (image) | `~/.local/share/containers/storage` | ~1.5 GB, doesn't grow with use |
 | n8n's console log | system journal (`journalctl --user CONTAINER_NAME=n8n`) | capped by Linux |
-| Settings | `~/Desktop/n8n-manager/config/n8n-manager.env` | tiny |
+| Settings | `~/n8n-home/config/n8n-manager.env` | tiny |
 
 ---
 
@@ -246,7 +281,7 @@ The first `start` of a fresh copy also asks where to set up (same suggestions).
 ./n8n-manager move                      # lists your drives and asks where
 ./n8n-manager move /mnt/data            # data goes to /mnt/data/n8n-data
 ./n8n-manager move /mnt/data --backups  # backups go to /mnt/data/backups too
-./n8n-manager move ~/Desktop/n8n-manager   # back to the default place (data/)
+./n8n-manager move ~/n8n-home   # back to the default place (data/)
 ```
 
 | Step | What happens |
@@ -452,7 +487,7 @@ Security notes:
 | 5 | Prints the note below |
 
 > **About the browser warning.** Your browser warns because it doesn't know your
-> private CA. To stop the warning, import `~/Desktop/n8n-manager/config/tls/ca.crt`
+> private CA. To stop the warning, import `~/n8n-home/config/tls/ca.crt`
 > into the browser as a trusted authority (Firefox: Settings → Privacy & Security →
 > Certificates → View Certificates → Authorities → Import, tick *Trust this CA to
 > identify websites*). **Do this only on your own machines.** `n8n-manager cert` shows
@@ -531,23 +566,38 @@ changes one and applies it right away (n8n is recreated if needed — your data 
 
 | Setting | Default | Values | What it means |
 |---|---|---|---|
-| `engine` | `podman` | `podman`, `docker` | Which container engine runs n8n — see below |
+| `engine` | chosen in setup | `podman`, `docker` | Which container engine runs n8n — see below |
 | `version` | current stable, pinned | e.g. `3.5.6` | Changed with `update` (§8) — `set version` goes through the same checks |
 | `access` | `local` | `local`, `lan`, or one of this machine's IPs | Who can reach n8n — see §12 |
-| `port` | `5678` | 1024–65535 | Port n8n is reached on |
+| `port` | `5678` | 1–65535 (below 1024 asks for extra permission) | Port n8n is reached on |
 | `hostname` | `auto` (FQDN) | `auto`, an FQDN, or an IP | Name in n8n's links, webhooks and certificate (§9) |
 | `protocol` | `http` | `http`, `https` | Encryption (§9) |
 | `tls-cert`, `tls-key` | `auto` | `auto` or PEM files | HTTPS certificate (§9) |
 | `timezone` | this machine's | e.g. `America/Puerto_Rico` | For schedules and dates |
 
+### Help for every setting
+
+`./n8n-manager set <setting>` (no value) prints a card: what the setting does, what you can enter, examples
+and a tip — for example `set backup-time` says "Write 02:30, not 2:30 or 2am". In the menu
+(Settings → Change a setting) the same card appears; settings with a few fixed options (engine, protocol,
+backup schedule, on/off) are picked from a list, and a typed value is checked at once and asked again, with the
+reason, until it is valid (Enter cancels). A wrong value, a missing certificate file or a container network that
+doesn't exist is refused **before** anything is touched.
+
 ### Podman or Docker
 
-Both work the same way with this script; **Podman is the default**. Switch any time
+Both work the same way with this script. Setup asks you which to use (see §1); the one it recommends is
+Podman for its security, but only an engine that can really run containers here can be chosen. Switch any time
 with `./n8n-manager set engine docker` (or `podman`): the container moves, your data
-stays. If the engine you name isn't installed, the script offers to install it (`apt`, `dnf`, `zypper` or `pacman`; asks for sudo). After installing Docker, log out and back in once so your user can use it.
+stays.
+
+**An engine that can't run is refused**, before your running n8n is touched. Reasons: Podman has no user-ID range
+for your account in `/etc/subuid` (fix: `sudo usermod --add-subuids 100000-165535 --add-subgids 100000-165535 $USER`,
+which setup offers to run), Podman older than 4.3, Docker's service not running, rootless Docker, or Docker without
+permission for your user (add yourself to the `docker` group). If the engine you name isn't installed, the script offers to install it (`apt`, `dnf`, `zypper` or `pacman`; asks for sudo). After installing Docker, log out and back in once so your user can use it.
 Some distros ship a `docker` command that is really Podman; the script detects that and treats it as Podman.
 
-| | Podman (default) | Docker |
+| | Podman (recommended) | Docker |
 |---|---|---|
 | Runs as | **your user** (rootless) — no root daemon | a root daemon (`dockerd`) |
 | If n8n were compromised | attacker is your unprivileged user at most | daemon is root; the `docker` group is root-equivalent |
@@ -877,6 +927,9 @@ This instance (2026-12-12): no key activated — plain Community Edition, nothin
 | Browser says the certificate isn't trusted | Install `config/tls/ca.crt` on that machine (`./n8n-manager cert`), or use your company's certificate |
 | Browser says the name doesn't match | Open n8n by a name listed in `./n8n-manager cert`, or set `hostname` to the name you use |
 | n8n doesn't come back after a reboot | Fixed: Podman containers now use restart policy `always`; `stop` keeps it stopped across reboots |
+| "Podman can't run n8n on this machine … /etc/subuid" | Run the command shown (`sudo usermod --add-subuids 100000-165535 --add-subgids 100000-165535 $USER`) or choose Docker |
+| "Your user is not allowed to use Docker" | Setup offers to add you to the `docker` group; then log out and in, or run through `sg docker` |
+| The setup was cancelled halfway | Nothing is kept — run `./n8n-manager` again |
 | Something else | `./n8n-manager status`, then `./n8n-manager logs --no-follow` |
 
 ---
@@ -891,7 +944,7 @@ This instance (2026-12-12): no key activated — plain Community Edition, nothin
 | Typos | `n8n-manager stauts` → *Did you mean: start status?* |
 | Interrupted? | If a backup, restore, move, clean or update is stopped midway (terminal closed, Ctrl+C, kill, error), n8n is started again and half-written files are removed. Recorded in `history` as *interrupted* / *failed* |
 | Errors | An unexpected error names the function and line, and the exact `--debug` command to see more |
-| Tests | `tests/smoke.sh` (83 checks, ~3 min) or `tests/smoke.sh --quick` (15 checks, seconds). Uses its own container, port 5695, folder and timers — safe next to your n8n |
+| Tests | `tests/smoke.sh` (82 checks with `SMOKE_ENGINE=docker`, ~3 min; Podman is the default engine) or `tests/smoke.sh --quick` (15 checks, seconds). Uses its own container, port 5695, folder and timers — safe next to your n8n |
 
 ---
 
@@ -905,7 +958,7 @@ with bash ≥ 4.4 and run `./n8n-manager`. On first run it:
 | Step | Behaviour |
 |---|---|
 | Tools | Checks them and names the missing ones with **that distro's** install command (`apt-get`, `dnf`, `zypper`, `pacman`) |
-| Container engine | None installed → offers Podman (default) or Docker and installs it with that package manager |
+| Container engine | None installed → setup shows Podman and Docker and installs the one you choose with the package manager. An installed engine that can't run containers is refused, with the reason (§10) |
 | Hostname, IP | Read from the new machine (`hostname -f`), not copied |
 | Folders | Creates `config/`, `data/`, `backups/`, `.state/` next to the script, private to you |
 | SELinux (Fedora/RHEL) | Detected; volumes get `:Z` |
@@ -914,7 +967,7 @@ with bash ≥ 4.4 and run `./n8n-manager`. On first run it:
 
 Checked on 2026-12-12 in fresh containers of Fedora 45, Ubuntu 24.04, Arch and
 openSUSE Tumbleweed: `--version`, `help`, missing-tool detection and package names.
-Full runs (start, HTTPS, backups, the 83 tests) were done on this Parrot machine; on
+Full runs (start, HTTPS, backups, the 82 tests) were done on this Parrot/Kali machine; on
 another distro, run `tests/smoke.sh` once to confirm.
 
 | Needs | Why |
@@ -934,7 +987,7 @@ creates **on that machine**:
 
 ```bash
 # once, on this machine (use a PRIVATE repository)
-cd ~/Desktop/n8n-manager
+cd ~/n8n-home
 git add . && git commit -m "n8n-manager"
 git remote add origin git@github.com:<you>/n8n-manager.git
 git push -u origin main
@@ -966,7 +1019,7 @@ Git carries the script, not your n8n. To move n8n itself:
 
 | Path | What it is |
 |---|---|
-All in `~/Desktop/n8n-manager/`:
+All in `~/n8n-home/`:
 
 | Path | What it is |
 |---|---|

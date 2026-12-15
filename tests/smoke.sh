@@ -22,6 +22,7 @@ QUICK=false; [[ "${1:-}" == --quick ]] && QUICK=true
 
 T="$(mktemp -d "${TMPDIR:-/tmp}/n8n-manager-smoke.XXXXXX")"
 export N8N_MANAGER_CONTAINER=n8n-smoke NO_COLOR=1
+export N8N_MANAGER_HOMES_FILE="$T/homes"   # the test must not add itself to the real list of n8n-manager folders
 M="$T/nm/n8n-manager"
 PASS=0; FAIL=0; FAILED=()
 
