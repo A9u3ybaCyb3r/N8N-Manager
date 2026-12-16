@@ -129,7 +129,7 @@ on_exit() {
     done < "$CLEANUP_LIST"
     rm -f -- "$CLEANUP_LIST"
   fi
-  if [[ -n "${WIZ_FRESH_CONFIG:-}" && -z "${WIZ_DONE:-}" && -f "${CONFIG_FILE:-}" ]]; then rm -f -- "$CONFIG_FILE" 2>/dev/null; rmdir -- "$(dirname -- "$CONFIG_FILE")" 2>/dev/null; fi   # cancelled setup: leave no half-made settings
+  if [[ "${WIZ_FRESH_CONFIG:-}" == "$$" && -z "${WIZ_DONE:-}" && -f "${CONFIG_FILE:-}" ]]; then rm -f -- "$CONFIG_FILE" 2>/dev/null; rmdir -- "$(dirname -- "$CONFIG_FILE")" 2>/dev/null; fi   # cancelled setup: leave no half-made settings
   [[ -z "${AUDIT_LINE:-}" ]] || audit_write "$rc"
   if (( rc != 0 )) && [[ "$RUNNING_AT_START" == true && "$KEEP_STOPPED" != true && -n "${CFG_ENGINE:-}" ]]; then
     if exists 2>/dev/null; then
@@ -504,6 +504,21 @@ engine_check() {
 engine_name() { case "$1" in docker) echo Docker ;; podman) echo Podman ;; *) echo "$1" ;; esac; }
 
 # One line for menus
+# Recommends one engine (REC_ENGINE) and says why (REC_WHY). It only advises: the person always chooses.
+# $1 = the engine n8n runs on now, if there is one.
+engine_recommend() {
+  local cur="${1:-}" e rc podman_ok=false docker_ok=false
+  engine_check podman >/dev/null 2>&1 && podman_ok=true
+  engine_check docker >/dev/null 2>&1 && docker_ok=true
+  if [ -n "$cur" ] && { { [ "$cur" = podman ] && $podman_ok; } || { [ "$cur" = docker ] && $docker_ok; }; }; then
+    REC_ENGINE="$cur"; REC_WHY="n8n already runs on $(engine_name "$cur") and it works — switching is optional, nothing forces it"
+  elif $podman_ok && $docker_ok; then
+    REC_ENGINE=podman; REC_WHY="both work here; Podman has no root service and its ports respect the firewall"
+  elif $podman_ok; then REC_ENGINE=podman; REC_WHY="it is the one that works on this machine right now"
+  elif $docker_ok; then REC_ENGINE=docker; REC_WHY="it is the one that works on this machine right now"
+  elif engine_installed docker && ! engine_installed podman; then REC_ENGINE=docker; REC_WHY="it is installed and only needs a one-time permission"
+  else REC_ENGINE=podman; REC_WHY="neither works yet; Podman needs no group and no root service (one-time ID range fix)"; fi
+}
 engine_state_line() {
   local rc=0; engine_check "$1" || rc=$?
   case "$rc" in
@@ -567,7 +582,11 @@ select_engine() {
   if $docker_ok && $podman_ok; then
     if podman container exists "$CONTAINER" 2>/dev/null; then order=(podman docker)
     elif docker container inspect "$CONTAINER" >/dev/null 2>&1; then order=(docker podman)
-    else order=(podman docker); fi
+    else
+      # both are installed and nothing says which one n8n belongs on: that is the person's decision, never a guess
+      engine_recommend ""
+      die "Both Podman and Docker are installed, so choose which one runs n8n. Recommended: $(engine_name "$REC_ENGINE") ($REC_WHY). Run ./n8n-manager in a terminal to choose from a list, or pass it: ./n8n-manager setup --engine=podman|docker (or: ./n8n-manager set engine podman|docker). Nothing was changed."
+    fi
   elif $podman_ok; then order=(podman)
   elif $docker_ok; then order=(docker)
   else install_engine; fi
@@ -3184,6 +3203,7 @@ menu_select() {
   while [ $# -gt 0 ] && [ "$1" != -- ]; do labels+=("$1"); shift; done
   shift; descs=("$@")
   local n=${#labels[@]} idx=0 i key rest first=true w=0 cols room plain
+  [[ "${MENU_START:-}" =~ ^[0-9]+$ ]] && (( MENU_START < n )) && idx=$MENU_START
   for i in "${!labels[@]}"; do (( ${#labels[$i]} > w )) && w=${#labels[$i]}; done
   [ -z "${MENU_HEAD:-}" ] || { local _h="${MENU_HEAD%%|*}"; (( ${#_h} > w )) && w=${#_h}; }
   # A row longer than the window would wrap and garble the redraw: cut descriptions to fit, with "…"
@@ -4531,8 +4551,14 @@ scan_existing_n8n() {
   done
 }
 
-engine_mark() {
-  if engine_installed "$1"; then echo "${G}✔${N} $(engine_status "$1" | sed 's/^installed: //')"; else echo "${R}✘${N} not installed"; fi
+engine_mark() {   # installed is not the same as usable: say which one this machine can really run n8n with
+  engine_installed "$1" || { echo "${R}✘${N} not installed"; return 0; }
+  local v rc=0; v="$(engine_status "$1" | sed 's/^installed: //')"; engine_check "$1" || rc=$?
+  case "$rc" in
+    0) echo "${G}✔${N} $v — ready to run n8n" ;;
+    3) echo "${Y}!${N} $v — installed; $USER needs permission to use it (the docker group)" ;;
+    *) echo "${Y}!${N} $v — installed, but can't run n8n yet: $ENGINE_WHY" ;;
+  esac
 }
 
 setup_banner() {
@@ -4672,6 +4698,16 @@ homes_using_engine() {
   return 0
 }
 
+# Which n8n containers run on an engine, managed or not: "n8n :5678 (running), other :5830 (exited)" or "none"
+n8n_on_engine() {
+  local e="$1" le n st d p out=""
+  while IFS='|' read -r le n st d; do
+    [ "$le" = "$e" ] || continue
+    p="$("$e" port "$n" 2>/dev/null | head -1 | sed 's/.*://')"
+    out+="${out:+, }$n${p:+ :$p} ($st)"
+  done < <(scan_existing_n8n)
+  echo "${out:-none}"
+}
 engine_overview() {
   local rows=("$(cells 'Software' 'Version' 'State' 'Update' 'n8n runs on it')") e rc st v users n h up
   for e in podman docker; do
@@ -4681,7 +4717,7 @@ engine_overview() {
       3) st="${Y}needs permission${N}" ;; *) st="${R}can't run${N}: $ENGINE_WHY" ;;
     esac
     v="$(engine_version "$e")"; [ -n "$v" ] || v="—"
-    users="$(homes_using_engine "$e" | while IFS='|' read -r n h; do echo "$n ($(tildify "$h"))"; done | paste -sd, -)"; [ -n "$users" ] || users="—"
+    users="$(engine_installed "$e" && n8n_on_engine "$e" || echo "—")"; [ "$users" != none ] || users="none"
     up="$(engine_update_text "$e")"
     rows+=("$(cells "$(engine_name "$e")" "$v" "$st" "$up" "$users")")
   done
@@ -4825,11 +4861,26 @@ engine_do_uninstall() {
   engine_installed "$e" || { info "$n isn't installed."; return 0; }
   [ "$(pkg_family)" != unknown ] || die "$n can't be removed automatically on this system. Remove it with your package manager."
   others="$(homes_using_engine "$e")"
-  local -a uses=(); local confirmed=false
+  local -a uses=() loose=(); local confirmed=false
+  # n8n containers that n8n-manager doesn't manage (yet) also go down with the software: name them too, stop them cleanly
+  local ln le lname lstate ldata
+  while IFS='|' read -r le lname lstate ldata; do
+    [ "$le" = "$e" ] && [ -n "$lname" ] || continue
+    if grep -q "^$lname|" <<< "$others" 2>/dev/null; then continue; fi
+    managed_home_of "$lname" "$ldata" >/dev/null 2>&1 && continue
+    loose+=("$lname|$lstate|$ldata")
+  done < <(scan_existing_n8n)
+  if [ ${#loose[@]} -gt 0 ] && [ -z "$others" ]; then others="loose"; fi
   if [ -n "$others" ]; then
     local nm fo oth; [ "$e" = docker ] && oth=podman || oth=docker
     echo "${R}!${N} n8n runs on $n here:"
-    while IFS='|' read -r nm fo; do echo "    $nm  ($(tildify "$fo"))"; uses+=("$nm|$fo"); done <<< "$others"
+    if [ "$others" != loose ]; then
+      while IFS='|' read -r nm fo; do echo "    $nm  ($(tildify "$fo"))"; uses+=("$nm|$fo"); done <<< "$others"
+    fi
+    for ln in ${loose[@]+"${loose[@]}"}; do
+      IFS='|' read -r lname lstate ldata <<< "$ln"
+      echo "    $lname  (${lstate}; not managed by n8n-manager yet — data: $(tildify "${ldata:-in a Docker volume}"))"
+    done
     if [ "$ASSUME_YES" = true ] || ! is_tty; then
       die "Removing $n would take that n8n down, so this needs a terminal and your typed confirmation (--yes is not enough). Or move n8n first: n8n-manager set engine $oth. Nothing was changed."
     fi
@@ -4867,10 +4918,14 @@ engine_do_uninstall() {
     local a; read -r a || true
     [ "$a" != DELETE ] || purge=true
   fi
-  if [ ${#uses[@]} -gt 0 ]; then
+  if [ ${#uses[@]} -gt 0 ] || [ ${#loose[@]} -gt 0 ]; then
     [ ! -f "$CONFIG_FILE" ] || exec 9>&-   # n8n-manager removes the containers itself, and takes the lock to do it
     local u2 nm2 fo2
-    for u2 in "${uses[@]}"; do
+    for ln in ${loose[@]+"${loose[@]}"}; do
+      lname="${ln%%|*}"; step "Stopping $lname (not managed by n8n-manager; its data stays where it is)"
+      "$e" stop -t 30 "$lname" >/dev/null 2>&1 || warn "Couldn't stop $lname cleanly."
+    done
+    for u2 in ${uses[@]+"${uses[@]}"}; do
       nm2="${u2%%|*}"; fo2="${u2#*|}"
       [ -x "$fo2/n8n-manager" ] || die "Can't find n8n-manager in $(tildify "$fo2") to stop n8n there. Nothing was changed."
       step "Stopping n8n ($nm2) in $(tildify "$fo2") and removing its container"
@@ -5005,12 +5060,20 @@ pick_engine() {
   fi
   echo
   echo "  ${D}Podman: no root daemon, safer by design.   Docker: most widely used; its ports bypass the firewall.${N}"
+  local nh=""
+  for e in podman docker; do engine_installed "$e" && nh+="${nh:+   }$(engine_name "$e"): $(n8n_on_engine "$e")"; done
+  echo "  ${D}n8n already on this machine —  $nh${N}"
   while true; do
-    local -a L=("Podman" "Docker") V=(podman docker) DS=()
+    local -a L=("Podman" "Docker") V=(podman docker) DS=(); local start=0 k
     for e in podman docker; do DS+=("$(engine_state_line "$e")"); done
+    # recommended, not decided: the cursor starts on the recommendation, and you can pick the other one
+    engine_recommend "${PICK_CURRENT:-}"
+    [ "$REC_ENGINE" = docker ] && start=1
+    DS[$start]="${G}recommended${N} — ${DS[$start]}"
+    echo "  ${B}Recommended: $(engine_name "$REC_ENGINE")${N} — $REC_WHY. The choice is yours."
     L+=("Cancel"); V+=(cancel); DS+=("leave setup without changing anything")
     echo
-    MENU_HEAD="Software|Status on this machine" MENU_BACK="cancel setup" menu_select "${L[@]}" -- "${DS[@]}" || return 1
+    MENU_START=$start MENU_HEAD="Software|Status on this machine" MENU_BACK="cancel setup" menu_select "${L[@]}" -- "${DS[@]}" || return 1
     e="${V[$MENU_PICK]}"; [ "$e" != cancel ] || return 1
     rc=0; engine_check "$e" || rc=$?
     case "$rc" in
@@ -5379,6 +5442,8 @@ n8n_fact_sheet() {   # n8n_fact_sheet ENGINE NAME STATE DATA [HOME]
     else rows+=("$(cells 'Will be at' "$url")"); fi
   fi
   if [ -n "$lan" ] && [ "$state" = running ]; then rows+=("$(cells 'From other PCs' "$lan")"); fi
+  local oe; [ "$e" = docker ] && oe=podman || oe=docker
+  rows+=("$(cells 'Runs on' "$(engine_name "$e") $(engine_version "$e")$(engine_installed "$oe" && echo " — $(engine_name "$oe") is also installed, not used by this n8n")")")
   rows+=("$(cells Version "${ver:-unknown}")")
   if [ -n "$data" ]; then rows+=("$(cells 'Data stored' "$(tildify "$data")${size:+  ($size)}")")
   else rows+=("$(cells 'Data stored' 'in a Docker volume (not a normal folder)')"); fi
@@ -5396,6 +5461,40 @@ engine_switch_hint() {
     3) echo "needs a one-time permission first" ;;
     *) echo "not available here — needs a one-time fix" ;;
   esac
+}
+
+# Guided engine switch: explains both options, recommends one, lets the person choose. 0 = go ahead and switch.
+switch_guide() {
+  local cur="$1" other="$2" rc=0 cn on L2 K2 D2 rec
+  cn="$(engine_name "$cur")"; on="$(engine_name "$other")"
+  engine_check "$other" || rc=$?
+  engine_recommend "$cur"
+  engine_check "$other" >/dev/null 2>&1 || true   # engine_recommend checked both: read this one's reason and fix again
+  echo
+  table "Where n8n can run" \
+    "$(cells Software 'n8n on it' 'Can it run n8n here?')" \
+    "$(cells "$cn" "$(n8n_on_engine "$cur")" "$(engine_state_line "$cur" | sed 's/^installed — //')")" \
+    "$(cells "$on" "$(engine_installed "$other" && n8n_on_engine "$other" || echo none)" "$(engine_state_line "$other" | sed 's/^installed — //')")"
+  echo "  ${B}Recommended: $(engine_name "$REC_ENGINE")${N} — $REC_WHY."
+  echo "  ${D}Switching recreates the container; your workflows, logins and backups stay where they are.${N}"
+  local -a LB=() KD=() DD=()
+  case "$rc" in
+    0) KD+=(go); LB+=("Switch to $on"); DD+=("recreates the container on $on; your data is kept") ;;
+    1) KD+=(fix); LB+=("Install $on, then switch"); DD+=("installs $on first (asks for sudo, explains why)") ;;
+    *) KD+=(fix); LB+=("Fix $on, then switch"); DD+=("one-time: ${ENGINE_FIX:-$ENGINE_WHY}") ;;
+  esac
+  KD+=(stay); LB+=("Stay on $cn"); DD+=("change nothing")
+  if [ "$REC_ENGINE" = "$cur" ]; then LB[1]="${LB[1]} (recommended)"; else LB[0]="${LB[0]} (recommended)"; fi
+  echo
+  local st=0; [ "$REC_ENGINE" = "$cur" ] && st=1
+  MENU_START=$st MENU_HEAD="Choice|What happens" MENU_BACK="back, change nothing" menu_select "${LB[@]}" -- "${DD[@]}" || return 1
+  [ "${KD[$MENU_PICK]}" != stay ] || { echo "  n8n stays on $cn; nothing was changed."; return 1; }
+  if [ "${KD[$MENU_PICK]}" = fix ]; then
+    if [ "$rc" = 1 ]; then install_engine "$other" || return 1; else engine_fix "$other" || true; fi
+    rc=0; engine_check "$other" || rc=$?
+    if [ "$rc" != 0 ]; then echo "  ${R}✘ $on still can't run n8n:${N} $ENGINE_WHY. n8n stays on $cn; nothing else was changed."; return 1; fi
+  fi
+  echo; ask_yes "Switch n8n to $on now? (recreates the container; data kept)" || { echo "  n8n stays on $cn."; return 1; }
 }
 
 start_menu() {
@@ -5446,15 +5545,7 @@ start_menu() {
   MENU_HEAD="Choice|What it does" MENU_BACK=quit menu_select "${L[@]}" -- "${DS[@]}" || return 1
   case "${K[$MENU_PICK]}" in
     engine) local cur other rc=0; cur="$(saved_engine "${H[$MENU_PICK]}")"; [ "$cur" = docker ] && other=podman || other=docker
-            engine_check "$other" || rc=$?
-            if [ "$rc" = 2 ] || [ "$rc" = 3 ]; then   # refused: it can't run containers here (the fix is offered)
-              echo; echo "  ${R}✘ $(engine_name "$other") can't run n8n on this machine:${N} $ENGINE_WHY."
-              echo "  n8n stays on $(engine_name "$cur"); nothing was changed."
-              if ask_yes "  Fix it now ($ENGINE_FIX)?"; then engine_fix "$other" >/dev/null 2>&1 || true; fi
-              engine_check "$other" || { echo "  Still can't run: $ENGINE_WHY."; echo; continue; }
-            fi
-            echo; echo "  Switching to ${B}$(engine_name "$other")${N} recreates the container; your data and settings are kept."
-            ask_yes "Switch to $(engine_name "$other")?" || return 1
+            switch_guide "$cur" "$other" || { echo; continue; }
             run_in_home "${H[$MENU_PICK]}" set engine "$other" ;;
     open) # the other folder must not inherit "this machine is fresh" from this run
           run_in_home "${H[$MENU_PICK]}" ;;
@@ -5471,7 +5562,7 @@ setup_wizard() {
   local interactive=false; if is_tty && [ "$ASSUME_YES" != true ]; then interactive=true; fi
   local resume="${N8N_MANAGER_WIZ_RESUME:-}"
   # A setup that is cancelled before the install is confirmed must leave nothing behind (not even a saved engine choice)
-  if [ -z "$resume" ] && [ -n "${N8N_MANAGER_FRESH:-}" ]; then export WIZ_FRESH_CONFIG=1; fi   # the folder had no settings or data before this run
+  if [ -z "$resume" ] && [ -n "${N8N_MANAGER_FRESH:-}" ]; then export WIZ_FRESH_CONFIG=$$; fi   # the folder had no settings or data before this run
   # 1. Container software: check, choose, install. (Re-run after the folder was chosen: already done.)
   local adopted=false rc
   if [ -n "$resume" ]; then select_engine
