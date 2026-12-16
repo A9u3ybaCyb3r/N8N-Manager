@@ -69,6 +69,12 @@ check "set (show)" 0 "$M" set
 check "invalid setting value refused" 1 "$M" set port abc
 check "completion script is valid bash" 0 bash -c "bash -n <(\"$M\" completion bash)"
 check "history (empty)" 0 "$M" history
+check "help engine" 0 "$M" help engine; has "help engine lists the actions" "engine install"
+check "engine (status)" 0 "$M" engine; has "engine shows both software" "Podman"; has "engine shows Docker" "Docker"
+has "engine shows whether an update exists" "Update"
+check "engine bad action refused" 1 "$M" engine frobnicate
+check "engine bad software refused" 1 "$M" engine uninstall foo
+check "engine update needs a terminal or --yes" 1 "$M" engine update "$ENG" </dev/null; has "engine update says why" "terminal"
 
 if [[ "$QUICK" == true ]]; then
   echo; echo "Passed $PASS, failed $FAIL"; (( FAIL == 0 )); exit
@@ -77,6 +83,8 @@ fi
 echo "Running n8n (version $VER, container n8n-smoke, port 5695)"
 check "start" 0 "$M" start; has "start reports running" "is running"
 check "status" 0 "$M" status; has "status shows exposure" "not exposed"
+check "engine uninstall refused while n8n runs on it" 1 "$M" engine uninstall "$ENG" --yes; has "refusal names the n8n" "runs on"; has "refusal changes nothing" "Nothing was changed"
+check "engine still installed afterwards" 0 "$M" engine; has "engine lists the one n8n uses" "n8n-smoke"
 c=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:5695/healthz); [[ "$c" == 200 ]] && ok "n8n answers (healthz 200)" || bad "n8n answers (healthz $c)"
 if [[ "$ENG" == podman ]]; then   # systemd scope placement is Podman-specific
 cg="$(sed 's|.*/||' "/proc/$("$ENG" inspect n8n-smoke --format '{{.State.ConmonPid}}')/cgroup" 2>/dev/null)"

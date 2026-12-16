@@ -90,7 +90,7 @@ Script: ~3,650 lines of bash, 220 functions. Checked by hand plus targeted searc
 | C6 | No trace mode, no per-command `--help`, no typo help | Ease of use | `--debug`, `--help`, "Did you mean" |
 | C7 | No record of who changed what | Audit / accountability | `history` (secrets masked) |
 | C8 | Same IP-listing pipeline copied 6 times; `seq` loops | Maintainability | One helper; `for ((…))` |
-| C9 | No automated tests — most bugs this week were found by hand | Regressions | `tests/smoke.sh`: 61 checks, ~2 min, safe next to live |
+| C9 | No automated tests — most bugs this week were found by hand | Regressions | `tests/smoke.sh`: 61 checks, ~2 min, safe next to live (97 checks at 3.9.0) |
 
 ### Still open (recommendations)
 
@@ -102,3 +102,38 @@ Script: ~3,650 lines of bash, 220 functions. Checked by hand plus targeted searc
 | R4 | One 3,650-line file | Keep a single file (easy to copy, relocate, audit); it's organised in sections. Splitting into `lib/*.sh` only pays off with several maintainers |
 | R5 | Not tested: real Docker, rootful Podman, automatic update rollback, cross-drive move on real hardware | Add to `tests/` on a machine that has them |
 | R6 | Container hardening backlog: read-only root filesystem, memory/pids limits (tested OK), digest pinning, external task runners | See S6–S8 above |
+
+## 6. Review — n8n-manager 3.9.0 (2026-12-15): production readiness
+
+Script: ~5,700 lines of bash, 313 functions. Checked with `bash -n`, ShellCheck (clean at error level; 16 warnings and
+34 notes left, all style: unquoted unit names, `local x=$(…)`), 97 smoke checks on Docker (all pass), a sweep of 81
+setting values (a good and a bad one for every setting), the menus driven on throwaway instances, and stubbed runs for
+everything that installs or removes software.
+
+### Bugs found and fixed in this round
+
+| # | Finding | Fix |
+|---|---|---|
+| B1 | Switching engines removed the running n8n before checking the new engine could run; a stray answer counted as yes | The engine is checked first (`ensure_engine_usable`); unclear answers are asked again |
+| B2 | A bad network name removed the container before failing | Every setting is checked (`setting_check`) before anything changes |
+| B3 | A cancelled first setup left a half-made config | Removed on exit (`WIZ_FRESH_CONFIG`) |
+| B4 | The smoke test added its folder to the real registry | `N8N_MANAGER_HOMES_FILE` |
+| B5 | Menu rows wrapped and garbled the screen; selection and ✔ marks off by one column | Descriptions truncated to the width; padding counts characters |
+| B6 | `engine uninstall` stopped another n8n by a name that fell back to the default and hit a different container | The container name of each install is passed explicitly |
+| B7 | The last setup question said "Install and start" when nothing could start (Docker group declined) | Reads "Save these settings?" |
+| B8 | An unquoted search word in the menu's variable search | Quoted |
+
+### Still missing for production (in order)
+
+| # | Item | Why it matters |
+|---|---|---|
+| P1 | Nothing is committed yet; the scripts are not executable in git | No history, no release to install from |
+| P2 | No installer (`install.sh`/one-liner), tags or checksums | Installing means cloning and running by hand |
+| P3 | No CI (ShellCheck + smoke test on each push) | New bugs are found by hand |
+| P4 | Not run for real: the first-run wizard end to end, a real engine install/update/remove, Podman on a machine that can run it, a restore onto a populated instance | These paths are covered by stubs and throwaway instances only |
+| P5 | Backups stay on the same disk by default; no off-machine or encrypted copy | The encryption key for credentials is inside every backup |
+| P6 | Docker's published ports bypass ufw/firewalld | Documented and warned about; a `DOCKER-USER` rule could be an option |
+| P7 | SQLite only (no Postgres, queue mode, reverse-proxy recipes) | Fine for one person; the limit should be stated |
+| P8 | No SECURITY.md / CONTRIBUTING.md / man page; one 5,700-line file | Hygiene |
+
+Doing everything without the script: [manual-install.md](manual-install.md).

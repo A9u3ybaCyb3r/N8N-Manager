@@ -59,12 +59,28 @@ reason in `ENGINE_WHY` and the fix in `ENGINE_FIX`) or *Docker needs the group p
 | Docker | `docker info` works | Service down → can't run; service up but no permission → setup offers `usermod -aG docker` (if declined, setup continues and says `sudo` is then needed) |
 | Docker | not rootless Docker | Refused — unsupported, use Podman |
 | Podman | version ≥ 4.3 | Refused — needed for `--userns keep-id:uid=…` |
-| Podman | an ID range for your user in `/etc/subuid` and `/etc/subgid` | Refused — images can't be unpacked; setup offers the `usermod --add-subuids` fix |
+| Podman | an ID range for your user in `/etc/subuid` and `/etc/subgid` | Refused — images can't be unpacked; the install adds it automatically (with an explanation before the sudo prompt), the wizard's fix for an installed Podman asks first |
 | Podman | `podman info` works | Refused |
 
 Switching (`set engine`, `--engine`, the start menu's *Switch container software*) runs `ensure_engine_usable`
 **before** anything is removed: it offers to install or fix the engine and refuses, changing nothing, if it still
 can't run. (An earlier version removed the running container first and checked afterwards.)
+
+### Looking after the software itself (`engine`)
+
+`n8n-manager engine [status|install|update|uninstall] [docker|podman]` works on Docker and Podman, not on n8n. It runs
+before the wizard and before `select_engine`, from any folder, and never registers the folder. Package names come from
+`engine_pkg_candidates` (apt/dnf: `docker.io docker-ce docker-ce-cli containerd.io …`; others: `docker`; Podman: `podman`);
+only packages that are really installed are touched (`pkg_installed`), so a Docker installed another way is left to you.
+
+| Action | What it does |
+|---|---|
+| `install` | `engine_pkg_install` (the same function the wizard uses; it changes no setting). Docker: offers the `docker` group (`engine_fix` → `docker_user_access`) and says what declining means. Podman: adds the `/etc/subuid` + `/etc/subgid` block automatically, after `podman_range_explain` says what and why |
+| `update` | `engine_update_info` first, **without sudo**: apt reads `apt-cache policy` (and shows the age of the package list), dnf/zypper ask the repositories, pacman reads its synced database. Only a newer version leads to the question; then refresh the list, stop n8n if it runs on that engine, upgrade, start n8n again. A failed upgrade starts n8n again too |
+| `uninstall` | `homes_using_engine` lists every registered n8n that runs on it (this folder plus the registry). If there is one, a terminal and the typed word `REMOVE` are required (`--yes` is refused); each is then stopped with its own `remove --yes`, **passing that install's container name explicitly** (a name taken from the wrong place once removed another n8n's container). Stored containers and images go only if `DELETE` is typed (Podman: `system reset`; Docker: `/var/lib/docker`, `/var/lib/containerd`) |
+
+The hourly `check` runs `engine_update_info` for the engine n8n uses and notifies once per version (`.state/engine-notified`).
+The start screen, the Container software menu and `engine` show the result (`engine_update_text`).
 
 A cancelled setup removes any settings file it created (`WIZ_FRESH_CONFIG` / `WIZ_DONE`), so the next run starts clean.
 
@@ -309,7 +325,7 @@ journalctl --user -t n8n-manager                           # past alerts
 
 ## 10. Doing it by hand
 
-Equivalent commands (Podman; for Docker replace `podman` with `docker`):
+Every action as plain commands, with no script: **[manual-install.md](manual-install.md)**. A few everyday ones (Podman; for Docker replace `podman` with `docker`):
 
 | Task | Command |
 |---|---|

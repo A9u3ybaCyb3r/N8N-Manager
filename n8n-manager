@@ -20,7 +20,7 @@
 # ─────────────────────────────────────────────────────────────────────
 # shellcheck shell=bash
 set -Eeuo pipefail
-readonly MANAGER_VERSION="3.8.1"   # see docs/CHANGELOG.md
+readonly MANAGER_VERSION="3.9.0"   # see docs/CHANGELOG.md
 
 # Linux and bash 4.4+ only (associative arrays, ${x,,}, safe empty-array expansion)
 if (( BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 4) )); then
@@ -401,24 +401,36 @@ install_engine() {
     echo "  2) Docker — runs a root daemon; its published ports bypass ufw/firewalld rules"
     read -r -p "Choose 1 or 2 [1]: " pick
   fi
-  case "${pick:-1}:$pm" in
-    1:apt) sudo apt-get update && sudo apt-get install -y podman passt uidmap ;;
-    1:dnf) sudo dnf install -y podman passt shadow-utils ;;
-    2:apt) sudo apt-get update && sudo apt-get install -y docker.io && sudo systemctl enable --now docker ;;
-    2:dnf) install_docker_dnf ;;
-    1:zypper) sudo zypper install -y podman passt ;;
-    2:zypper) sudo zypper install -y docker && sudo systemctl enable --now docker ;;
-    1:pacman) sudo pacman -S --needed --noconfirm podman passt ;;
-    2:pacman) sudo pacman -S --needed --noconfirm docker && sudo systemctl enable --now docker ;;
-    *) die "Please choose 1 or 2." ;;
-  esac || die "Installation failed."
+  case "${pick:-1}" in 1) engine_pkg_install podman ;; 2) engine_pkg_install docker ;; *) die "Please choose 1 or 2." ;; esac
   if [ "${pick:-1}" = 1 ]; then
-    grep -q "^${USER}:" /etc/subuid 2>/dev/null \
-      || sudo usermod --add-subuids 100000-165535 --add-subgids 100000-165535 "$USER"
     CFG_ENGINE="podman"
   else
     CFG_ENGINE="docker"; save_config
     docker_user_access || DOCKER_NO_ACCESS=true
+  fi
+}
+
+# Installs the packages of one engine with the distro's package manager. Changes no settings:
+# used by setup (install_engine) and by "engine install" (which must not touch n8n's engine).
+engine_pkg_install() {   # podman | docker
+  local e="$1" pm; pm="$(pkg_family)"
+  [ "$pm" != unknown ] || die "$(engine_name "$e") can't be installed automatically on this system. Install it with your package manager, then run this again."
+  case "$e:$pm" in
+    podman:apt) sudo apt-get update && sudo apt-get install -y podman passt uidmap ;;
+    podman:dnf) sudo dnf install -y podman passt shadow-utils ;;
+    docker:apt) sudo apt-get update && sudo apt-get install -y docker.io && sudo systemctl enable --now docker ;;
+    docker:dnf) install_docker_dnf ;;
+    podman:zypper) sudo zypper install -y podman passt ;;
+    docker:zypper) sudo zypper install -y docker && sudo systemctl enable --now docker ;;
+    podman:pacman) sudo pacman -S --needed --noconfirm podman passt ;;
+    docker:pacman) sudo pacman -S --needed --noconfirm docker && sudo systemctl enable --now docker ;;
+    *) die "Unknown engine: $e" ;;
+  esac || die "Installation failed."
+  if [ "$e" = podman ] && ! grep -q "^${USER}:" /etc/subuid 2>/dev/null; then
+    # Not optional: without a block of user IDs Podman can't unpack images, so n8n could not run.
+    podman_range_explain
+    sudo usermod --add-subuids 100000-165535 --add-subgids 100000-165535 "$USER" \
+      && { podman system migrate >/dev/null 2>&1 || true; }
   fi
 }
 
@@ -1516,6 +1528,18 @@ cmd_check() {
       if [ "$notified" != "$line" ]; then
         notify normal "n8n update available" "n8n $line has fixes for your version $cur. Update: $SCRIPT_PATH update"
         sed -i "s/^notified=.*/notified=$line/" "$VERSIONS_CACHE"
+      fi
+    fi
+  fi
+  # A newer Docker/Podman for the software n8n runs on (from the package lists the system already has; one reminder per version)
+  if [ -n "$CFG_ENGINE" ] && engine_installed "$CFG_ENGINE" 2>/dev/null; then
+    engine_update_info "$CFG_ENGINE" cached
+    if [ "$ENGINE_AVAIL" = yes ]; then
+      local en_note; en_note="$CFG_ENGINE:${ENGINE_NEWVER:-new}"
+      info "$(engine_name "$CFG_ENGINE") update available${ENGINE_NEWVER:+: $ENGINE_NEWVER}"
+      if [ "$(cat "$STATE_DIR/engine-notified" 2>/dev/null || true)" != "$en_note" ]; then
+        notify normal "$(engine_name "$CFG_ENGINE") update available" "A newer $(engine_name "$CFG_ENGINE") is available. Update: $SCRIPT_PATH engine update"
+        mkdir -p -- "$STATE_DIR"; echo "$en_note" > "$STATE_DIR/engine-notified"
       fi
     fi
   fi
@@ -3724,7 +3748,7 @@ env_show() {
 }
 
 # ── Tab completion ───────────────────────────────────────────────────
-ALL_COMMANDS="setup start stop restart status access connectivity license logs version update cert backup backups restore storage clean move organize relocate remove uninstall reset set env history check help commands completion"
+ALL_COMMANDS="setup start stop restart status engine access connectivity license logs version update cert backup backups restore storage clean move organize relocate remove uninstall reset set env history check help commands completion"
 
 completion_values() {   # values offered after: set <setting>
   case "$1" in
@@ -3772,6 +3796,7 @@ $values      esac
     logs)     w="--no-follow" ;;
     help)     w="$ALL_COMMANDS" ;;
     completion) w="bash zsh install" ;;
+    engine)   w="status install update uninstall docker podman" ;;
     connectivity) w="microsoft" ;;
     license)  w="clear" ;;
     access)   w="local lan \$(ip -4 -o addr show scope global 2>/dev/null | awk '{print \$4}' | cut -d/ -f1)" ;;
@@ -4090,6 +4115,7 @@ cmd_help() {
     "$(cells env 'Any other n8n variable: env · env set NAME value · env unset NAME · env edit')" \
     "$(cells relocate "Move n8n-manager's folder elsewhere (any drive)")" \
     "$(cells organize "Gather an older install's loose files into one folder")" \
+    "$(cells engine 'Docker and Podman: see them · engine install · engine update · engine uninstall')" \
     "$(cells 'remove · uninstall' 'Remove the container (keep data) · remove everything n8n-manager set up')" \
     "$(cells completion 'Tab completion: completion install')" \
     "$(cells history 'Every change made with n8n-manager: when, who, what, result')" \
@@ -4123,6 +4149,7 @@ help_topic() {
     organize) what="For older installs that kept files loose next to the script: gathers them into one folder."; ex=("n8n-manager organize") ;;
     remove)   what="Removes the n8n container only. Data, settings and backups stay; start brings it back."; ex=("n8n-manager remove") ;;
     uninstall) what="Removes the container, the timers and the shortcut. Asks about the n8n images. Deleting the folder needs you to type DELETE (a final backup goes to your home folder first)."; ex=("n8n-manager uninstall") ;;
+    engine)   what="Looks after Docker and Podman themselves. engine: both, their versions and state. engine install: installs the one you pick (asks for sudo). engine update: updates it with your package manager (n8n is stopped and started again if it runs on it). engine uninstall: removes it; refused while an n8n runs on it, and your n8n data is never touched. Deleting what the software stored (containers, images) needs you to type DELETE."; ex=("n8n-manager engine" "n8n-manager engine install podman" "n8n-manager engine update docker" "n8n-manager engine uninstall docker") ;;
     reset)    what="Deletes ALL n8n data (workflows, credentials, history). Makes a final backup first and needs you to type DELETE."; ex=("n8n-manager reset") ;;
     set)      show_settings; return 0 ;;
     check)    what="What the hourly timer runs: disk space, certificate expiry, new n8n fixes. Alerts go to the desktop, the journal and alert-url."; ex=("n8n-manager check") ;;
@@ -4191,12 +4218,13 @@ cmd_menu() {
          "a short guide in plain English" \
          "close this menu (n8n keeps running)")
     else
-      K=(setup quit); L=("Set up n8n" "Quit"); DS=("guided setup: install and start n8n (adopts an existing n8n if there is one)" "close this menu")
+      K=(setup engine quit); L=("Set up n8n" "Container software" "Quit"); DS=("guided setup: install and start n8n (adopts an existing n8n if there is one)" "Docker and Podman: install, update, uninstall" "close this menu")
     fi
     echo "${D}Pick an area. Nothing changes until you confirm an action.${N}"
     MENU_BACK=quit MENU_HEAD="Area|What you can do there" menu_select "${L[@]}" -- "${DS[@]}" || { cls; return 0; }
     case "${K[$MENU_PICK]}" in
       guide) menu_guide ;;
+      engine) menu_engine ;;
       run) menu_run ;; net) menu_network ;; data) menu_data ;; set) menu_settings ;; setup) menu_setup ;;
       quit) cls; return 0 ;;
     esac
@@ -4370,13 +4398,13 @@ menu_pick_setting() {
 menu_setup() {
   while true; do
     cls; menu_header; echo "${B}Setup & maintenance${N}   ${D}Advanced actions. Anything that deletes data asks you first.${N}"
-    local -a K=(wizard cert relocate help uninstall reset back)
-    local -a L=("Guided setup again" "HTTPS certificate" "Move n8n-manager's folder" "All commands (help)" "Uninstall" "Delete all n8n data" "Back")
-    local -a DS=("the install wizard: engine, settings, start" "details, and how to trust it in your browser" "put this whole folder somewhere else" "every command and what it does" \
+    local -a K=(wizard engine cert relocate help uninstall reset back)
+    local -a L=("Guided setup again" "Container software" "HTTPS certificate" "Move n8n-manager's folder" "All commands (help)" "Uninstall" "Delete all n8n data" "Back")
+    local -a DS=("the install wizard: engine, settings, start" "Docker and Podman: install, update, uninstall" "details, and how to trust it in your browser" "put this whole folder somewhere else" "every command and what it does" \
                 "remove the container, timers and shortcut (asks about the data)" "${R}workflows, credentials and history — makes a final backup first${N}" "")
     MENU_HEAD="Action|What it does" menu_select "${L[@]}" -- "${DS[@]}" || return 0
     case "${K[$MENU_PICK]}" in
-      wizard) run setup ;; cert) run cert ;; relocate) run relocate ;; help) run commands ;;
+      wizard) run setup ;; engine) menu_engine ;; cert) run cert ;; relocate) run relocate ;; help) run commands ;;
       uninstall) run uninstall ;; reset) run reset ;; back) return 0 ;;
     esac
     menu_refresh
@@ -4405,7 +4433,7 @@ menu_env() {
       rm) read -r -p "Variable to remove  (Enter = cancel): " n || return 0; [ -z "$n" ] || run env unset "$n" ;;
       edit) run env edit ;;
       running) run env running ;;
-      all) read -r -p "Search for a word, e.g. smtp or timeout  (Enter = show all): " n || return 0; run env all $n ;;
+      all) read -r -p "Search for a word, e.g. smtp or timeout  (Enter = show all): " n || return 0; run env all ${n:+"$n"} ;;
       show) read -r -p "Variable name  (Enter = cancel): " n || return 0; [ -z "$n" ] || run env show "$n" ;;
       back) return 0 ;;
     esac
@@ -4530,10 +4558,392 @@ needs_setup() {
 }
 
 # Rootless Podman maps your user to a range of IDs listed in /etc/subuid; without it images fail to unpack.
+# ── Container software: install, update, uninstall ──────────────────
+# Docker and Podman come from the distro's package manager. These commands look after the engine
+# itself. They never touch n8n's data, which lives in this folder (not inside the engine).
+engine_pkg_candidates() {   # packages that make up engine $1 on this distro
+  case "$1:$(pkg_family)" in
+    podman:*) echo podman ;;
+    docker:apt|docker:dnf) echo "docker.io docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin" ;;
+    docker:*) echo docker ;;
+  esac
+}
+pkg_installed() {   # is package $1 installed through the package manager?
+  case "$(pkg_family)" in
+    apt) [ "$(dpkg-query -W -f='${db:Status-Abbrev}' "$1" 2>/dev/null | cut -c1-2)" = ii ] ;;
+    dnf|zypper) rpm -q "$1" >/dev/null 2>&1 ;;
+    pacman) pacman -Q "$1" >/dev/null 2>&1 ;;
+    *) return 1 ;;
+  esac
+}
+engine_pkgs_installed() {   # the packages of engine $1 that are installed, one per line
+  local p; for p in $(engine_pkg_candidates "$1"); do if pkg_installed "$p"; then echo "$p"; fi; done
+  return 0
+}
+engine_version() {
+  local v=""
+  case "$1" in
+    docker) v="$(docker --version 2>/dev/null | awk '{print $3}' | tr -d ,)" || true ;;
+    podman) v="$(podman --version 2>/dev/null | awk '{print $3}')" || true ;;
+  esac
+  echo "$v"
+}
+
+# Sets ENGINE_PRE (run first, may be empty) and ENGINE_CMD (the package command) for: update | remove
+ENGINE_PRE=(); ENGINE_CMD=()
+engine_pkg_cmd() {   # engine_pkg_cmd update|remove PACKAGE…
+  local act="$1"; shift
+  ENGINE_PRE=(); ENGINE_CMD=()
+  case "$act:$(pkg_family)" in
+    update:apt) ENGINE_PRE=(sudo apt-get update); ENGINE_CMD=(sudo apt-get install -y --only-upgrade "$@") ;;
+    update:dnf) ENGINE_CMD=(sudo dnf upgrade -y "$@") ;;
+    update:zypper) ENGINE_CMD=(sudo zypper --non-interactive update "$@") ;;
+    update:pacman) ENGINE_CMD=(sudo pacman -S --noconfirm "$@") ;;
+    remove:apt) ENGINE_CMD=(sudo apt-get remove -y "$@") ;;
+    remove:dnf) ENGINE_CMD=(sudo dnf remove -y "$@") ;;
+    remove:zypper) ENGINE_CMD=(sudo zypper --non-interactive remove "$@") ;;
+    remove:pacman) ENGINE_CMD=(sudo pacman -Rs --noconfirm "$@") ;;
+    *) return 1 ;;
+  esac
+}
+
+# Is there a newer version of engine $1?  Needs no sudo: it reads the package lists the system already has
+# (apt/pacman) or asks the repositories (dnf/zypper, "live"). Sets ENGINE_AVAIL (yes|no|unknown),
+# ENGINE_CURVER, ENGINE_NEWVER and, for apt, ENGINE_LISTAGE (hours since the package list was refreshed).
+ENGINE_AVAIL=""; ENGINE_NEWVER=""; ENGINE_CURVER=""; ENGINE_LISTAGE=""
+engine_update_info() {   # engine_update_info docker|podman [cached|live]
+  local e="$1" mode="${2:-cached}" p inst cand out rc=0; local -a pkgs=()
+  ENGINE_AVAIL=unknown; ENGINE_NEWVER=""; ENGINE_CURVER=""; ENGINE_LISTAGE=""
+  mapfile -t pkgs < <(engine_pkgs_installed "$e")
+  [ ${#pkgs[@]} -gt 0 ] || return 0
+  case "$(pkg_family)" in
+    apt)
+      ENGINE_CURVER="$(dpkg-query -W -f='${Version}' "${pkgs[0]}" 2>/dev/null || true)"
+      ENGINE_AVAIL=no
+      for p in "${pkgs[@]}"; do
+        inst="$(apt-cache policy "$p" 2>/dev/null | sed -n 's/^  Installed: //p')"
+        cand="$(apt-cache policy "$p" 2>/dev/null | sed -n 's/^  Candidate: //p')"
+        if [ -n "$cand" ] && [ "$cand" != "(none)" ] && dpkg --compare-versions "$cand" gt "$inst" 2>/dev/null; then ENGINE_AVAIL=yes; ENGINE_NEWVER="$cand"; break; fi
+      done
+      local stamp=/var/lib/apt/periodic/update-success-stamp t
+      [ -e "$stamp" ] || stamp=/var/lib/apt/lists
+      t="$(stat -c %Y "$stamp" 2>/dev/null || true)"
+      if [[ "$t" =~ ^[0-9]+$ ]]; then ENGINE_LISTAGE=$(( ($(date +%s) - t) / 3600 )); fi ;;
+    dnf)
+      ENGINE_CURVER="$(rpm -q --qf '%{VERSION}-%{RELEASE}' "${pkgs[0]}" 2>/dev/null || true)"
+      local -a fl=(); [ "$mode" = live ] || fl=(-C)   # -C: only what is already cached
+      out="$(dnf check-update -q "${fl[@]}" "${pkgs[@]}" 2>/dev/null)" || rc=$?
+      case "$rc" in 100) ENGINE_AVAIL=yes; ENGINE_NEWVER="$(awk 'NF >= 3 {print $2; exit}' <<< "$out")" ;; 0) ENGINE_AVAIL=no ;; esac ;;
+    zypper)
+      ENGINE_CURVER="$(rpm -q --qf '%{VERSION}-%{RELEASE}' "${pkgs[0]}" 2>/dev/null || true)"
+      out="$(zypper --non-interactive -q list-updates 2>/dev/null)" || { echo -n; return 0; }
+      ENGINE_AVAIL=no
+      for p in "${pkgs[@]}"; do
+        cand="$(awk -F'|' -v n="$p" '{a=$3; b=$5; gsub(/ /,"",a); gsub(/ /,"",b)} a==n {print b; exit}' <<< "$out")"
+        if [ -n "$cand" ]; then ENGINE_AVAIL=yes; ENGINE_NEWVER="$cand"; break; fi
+      done ;;
+    pacman)
+      ENGINE_CURVER="$(pacman -Q "${pkgs[0]}" 2>/dev/null | awk '{print $2}')" || true
+      out="$(pacman -Qu "${pkgs[@]}" 2>/dev/null || true)"   # "name old -> new", from the synced database
+      if [ -n "$out" ]; then ENGINE_AVAIL=yes; ENGINE_NEWVER="$(awk 'NR == 1 {print $4}' <<< "$out")"; else ENGINE_AVAIL=no; fi ;;
+  esac
+  return 0
+}
+engine_update_text() {   # one phrase for a table or menu: "update available (5.9.1)" | "up to date" | "can't tell"
+  engine_installed "$1" || { echo "—"; return 0; }
+  engine_update_info "$1" cached
+  case "$ENGINE_AVAIL" in
+    yes) echo "${Y}update available${N}${ENGINE_NEWVER:+ ($ENGINE_NEWVER)}" ;;
+    no) echo "${G}up to date${N}" ;;
+    *) echo "${D}can't tell${N}" ;;
+  esac
+}
+
+# n8n installs on this machine that run on engine $1 (this folder first), one "name|folder" per line
+homes_using_engine() {
+  local e="$1" n h; local -a out=()
+  if [ -f "$CONFIG_FILE" ] && [ "$CFG_ENGINE" = "$e" ]; then out+=("$CONTAINER|$SCRIPT_DIR"); fi
+  if [ -f "$HOMES_FILE" ]; then
+    while IFS='|' read -r n h; do
+      if [ -n "$h" ] && [ "$h" != "$SCRIPT_DIR" ] && [ "$(saved_engine "$h")" = "$e" ]; then out+=("$n|$h"); fi
+    done < "$HOMES_FILE"
+  fi
+  if [ ${#out[@]} -gt 0 ]; then printf '%s\n' "${out[@]}"; fi
+  return 0
+}
+
+engine_overview() {
+  local rows=("$(cells 'Software' 'Version' 'State' 'Update' 'n8n runs on it')") e rc st v users n h up
+  for e in podman docker; do
+    rc=0; engine_check "$e" || rc=$?
+    case "$rc" in
+      0) st="${G}ready${N}" ;; 1) st="${D}not installed${N}" ;;
+      3) st="${Y}needs permission${N}" ;; *) st="${R}can't run${N}: $ENGINE_WHY" ;;
+    esac
+    v="$(engine_version "$e")"; [ -n "$v" ] || v="—"
+    users="$(homes_using_engine "$e" | while IFS='|' read -r n h; do echo "$n ($(tildify "$h"))"; done | paste -sd, -)"; [ -n "$users" ] || users="—"
+    up="$(engine_update_text "$e")"
+    rows+=("$(cells "$(engine_name "$e")" "$v" "$st" "$up" "$users")")
+  done
+  table "Container software" "${rows[@]}"
+}
+
+# Chooses the engine for install | update | uninstall when none was named. Sets ENG_PICK; returns 1 when there is nothing to do.
+ENG_PICK=""
+engine_pick() {
+  local act="$1" e; local -a cand=()
+  for e in podman docker; do
+    if engine_installed "$e"; then [ "$act" = install ] || cand+=("$e"); else [ "$act" != install ] || cand+=("$e"); fi
+  done
+  if [ ${#cand[@]} -eq 0 ]; then
+    if [ "$act" = install ]; then info "Podman and Docker are both installed already."
+    else info "No container software is installed. Install one with: n8n-manager engine install"; fi
+    return 1
+  fi
+  if [ ${#cand[@]} -eq 1 ]; then ENG_PICK="${cand[0]}"; return 0; fi
+  is_tty || die "Say which one: n8n-manager engine $act docker|podman"
+  local -a L=() DS=()
+  for e in "${cand[@]}"; do L+=("$(engine_name "$e")"); DS+=("$(engine_state_line "$e")"); done
+  echo "Which one do you want to $act?"
+  MENU_HEAD="Software|State" menu_select "${L[@]}" -- "${DS[@]}" || return 1
+  ENG_PICK="${cand[$MENU_PICK]}"
+}
+
+cmd_engine() {
+  local sub="${1:-status}" e="${2:-}"
+  case "$sub" in
+    status) engine_overview
+            echo "  ${D}Install, update or remove one:  n8n-manager engine install|update|uninstall [docker|podman]${N}"; echo ;;
+    install|update|uninstall)
+      case "$e" in ""|docker|podman) ;; *) die "Usage: n8n-manager engine $sub [docker|podman]" ;; esac
+      if [ -z "$e" ]; then engine_pick "$sub" || return 0; e="$ENG_PICK"; fi
+      case "$sub" in
+        install) engine_do_install "$e" ;; update) engine_do_update "$e" ;; uninstall) engine_do_uninstall "$e" ;;
+      esac ;;
+    *) die "Usage: n8n-manager engine [status | install | update | uninstall] [docker|podman]" ;;
+  esac
+}
+
+# Said after the "add you to the docker group" offer was declined: what that means in practice
+engine_sudo_note() {
+  [ "$1" = docker ] || return 0
+  local rc=0; engine_check docker || rc=$?
+  [ "$rc" = 3 ] || return 0
+  echo "  ${Y}!${N} $USER is not in the docker group, so every docker command needs sudo, and n8n-manager can't run n8n on Docker for you."
+  echo "    Add yourself any time:  n8n-manager engine install docker   (it asks again), or:  sudo usermod -aG docker $USER  and log in again."
+}
+
+engine_do_install() {
+  local e="$1" n rc=0; n="$(engine_name "$e")"
+  if engine_installed "$e"; then
+    info "$n is already installed ($(engine_version "$e"))."
+    engine_check "$e" || rc=$?
+    if [ "$rc" != 0 ]; then
+      echo "  ${Y}!${N} It can't run n8n yet: $ENGINE_WHY."
+      if is_tty && [ "$ASSUME_YES" != true ] && ask_yes "  Fix it now ($ENGINE_FIX)?"; then engine_fix "$e" || true; fi
+      engine_sudo_note "$e"
+    fi
+    return 0
+  fi
+  is_tty || [ "$ASSUME_YES" = true ] || die "Run this in a terminal (or pass --yes) to install $n."
+  [ "$(pkg_family)" != unknown ] || die "$n can't be installed automatically on this system. Install it with your package manager."
+  echo
+  case "$e" in
+    podman) echo "  ${B}Podman${N} — recommended: no background service with root rights, n8n runs as your user." ;;
+    docker) echo "  ${B}Docker${N} — the most common one. It runs a root service; its published ports bypass ufw/firewalld rules." ;;
+  esac
+  echo
+  ask_yes "Install $n now (asks for sudo)?" || { info "Nothing changed."; return 0; }
+  step "Installing $n"
+  engine_pkg_install "$e"
+  info "$n $(engine_version "$e") installed"
+  rc=0; engine_check "$e" || rc=$?
+  if [ "$rc" = 3 ] || [ "$rc" = 2 ]; then
+    echo "  ${Y}!${N} It can't run n8n yet: $ENGINE_WHY."
+    if ask_yes "  Fix it now ($ENGINE_FIX)?"; then engine_fix "$e" || true; fi
+    engine_sudo_note "$e"
+  fi
+  echo "  ${D}n8n keeps using its current software. To run n8n on $n: n8n-manager set engine $e${N}"
+}
+
+engine_do_update() {
+  local e="$1" n cur new was_running=false refreshed=""; local -a pkgs=(); n="$(engine_name "$e")"
+  engine_installed "$e" || die "$n isn't installed. Install it with: n8n-manager engine install $e"
+  [ "$(pkg_family)" != unknown ] || die "$n can't be updated automatically on this system. Update it with your package manager."
+  mapfile -t pkgs < <(engine_pkgs_installed "$e")
+  [ ${#pkgs[@]} -gt 0 ] || die "$n wasn't installed with this system's package manager (a download, snap or script?). Update it the way you installed it."
+  cur="$(engine_version "$e")"
+  is_tty || [ "$ASSUME_YES" = true ] || die "Run this in a terminal (or pass --yes) to update $n."
+  [ ! -f "$CONFIG_FILE" ] || lock
+  engine_pkg_cmd update "${pkgs[@]}" || die "Can't update $n on this system."
+  step "Checking for a newer $n (no sudo needed)"
+  engine_update_info "$e" live
+  local age=""; [ -z "$ENGINE_LISTAGE" ] || age="package list refreshed $(( ENGINE_LISTAGE >= 48 ? ENGINE_LISTAGE / 24 : ENGINE_LISTAGE )) $( [ "$ENGINE_LISTAGE" -ge 48 ] && echo days || echo hours) ago"
+  echo
+  table "Update $n" \
+    "$(cells 'What' 'Detail')" \
+    "$(cells 'Installed' "${cur:-unknown} (package ${ENGINE_CURVER:-?})")" \
+    "$(cells 'Newest available' "$(case "$ENGINE_AVAIL" in yes) echo "${Y}${ENGINE_NEWVER:-a newer version}${N}" ;; no) echo "${G}none — you have the newest${N}" ;; *) echo "can't tell from here" ;; esac)${age:+  ($age)}")" \
+    "$(cells 'Packages' "${pkgs[*]}")" \
+    "$(cells 'During the update' "$( [ "$e" = docker ] && echo 'the Docker service restarts; n8n is stopped first and started again' || echo 'running containers are not touched')")" \
+    "$(cells 'Your n8n data' 'not touched (it lives in your n8n folder)')"
+  echo
+  case "$ENGINE_AVAIL" in
+    yes) ask_yes "Update $n to ${ENGINE_NEWVER:-the newer version} now (asks for sudo)?" || { info "Nothing changed."; return 0; } ;;
+    no)  if [ "$(pkg_family)" = apt ]; then
+           echo "  ${D}This is what the last package-list refresh knows. A refresh needs sudo.${N}"
+           ask_yes "Refresh the package list now and check again?" || { info "Nothing changed."; return 0; }
+           step "Refreshing the package list"; "${ENGINE_PRE[@]}" || die "Couldn't refresh the package list. Nothing was changed."
+           refreshed=1; engine_update_info "$e" live
+           if [ "$ENGINE_AVAIL" != yes ]; then info "$n ${cur:-} is already the newest version your system offers."; return 0; fi
+           ask_yes "Update $n to ${ENGINE_NEWVER:-the newer version} now (asks for sudo)?" || { info "Nothing changed."; return 0; }
+         else info "$n ${cur:-} is already the newest version your system offers."; return 0; fi ;;
+    *)   ask_yes "I can't tell whether a newer version exists. Try the update anyway (asks for sudo)?" || { info "Nothing changed."; return 0; } ;;
+  esac
+  if [ ${#ENGINE_PRE[@]} -gt 0 ] && [ "$(pkg_family)" = apt ] && [ "$ENGINE_AVAIL" = yes ] && [ -z "$refreshed" ]; then
+    step "Refreshing the package list"; "${ENGINE_PRE[@]}" || die "Couldn't refresh the package list. Nothing was changed."
+  fi
+  if [ "$CFG_ENGINE" = "$e" ] && [ -f "$CONFIG_FILE" ] && exists && running; then was_running=true; fi
+  if [ "$was_running" = true ]; then stop_container; fi
+  step "Updating $n"
+  if ! "${ENGINE_CMD[@]}"; then
+    warn "The update did not finish (see the messages above). Check $n with: n8n-manager engine"
+    if [ "$was_running" = true ]; then bring_up || warn "n8n didn't start again. Try: n8n-manager start"; fi
+    return 1
+  fi
+  new="$(engine_version "$e")"
+  if [ "$new" = "$cur" ]; then info "$n is already the newest version your system offers ($new)."
+  else info "$n updated: $cur → $new"; fi
+  if [ "$e" = docker ] && command -v systemctl >/dev/null 2>&1 && ! systemctl is-active --quiet docker 2>/dev/null; then
+    sudo systemctl enable --now docker || warn "The Docker service isn't running. Start it: sudo systemctl enable --now docker"
+  fi
+  if [ "$was_running" = true ]; then step "Starting n8n again"; bring_up || warn "n8n didn't start again. Try: n8n-manager start"; fi
+}
+
+engine_do_uninstall() {
+  local e="$1" n others; local -a pkgs=(); n="$(engine_name "$e")"
+  engine_installed "$e" || { info "$n isn't installed."; return 0; }
+  [ "$(pkg_family)" != unknown ] || die "$n can't be removed automatically on this system. Remove it with your package manager."
+  others="$(homes_using_engine "$e")"
+  local -a uses=(); local confirmed=false
+  if [ -n "$others" ]; then
+    local nm fo oth; [ "$e" = docker ] && oth=podman || oth=docker
+    echo "${R}!${N} n8n runs on $n here:"
+    while IFS='|' read -r nm fo; do echo "    $nm  ($(tildify "$fo"))"; uses+=("$nm|$fo"); done <<< "$others"
+    if [ "$ASSUME_YES" = true ] || ! is_tty; then
+      die "Removing $n would take that n8n down, so this needs a terminal and your typed confirmation (--yes is not enough). Or move n8n first: n8n-manager set engine $oth. Nothing was changed."
+    fi
+    local orc=0; engine_check "$oth" || orc=$?
+    echo
+    echo "  Removing $n stops that n8n and removes its container. Its data, backups and settings stay in its folder."
+    if [ "$orc" = 0 ]; then echo "  Afterwards: n8n-manager set engine $oth  puts n8n back (on $(engine_name "$oth"), which is ready)."
+    elif [ "$orc" = 1 ]; then echo "  ${Y}$(engine_name "$oth") isn't installed${N}, so n8n stays down until you install one: n8n-manager engine install $oth"
+    else echo "  ${Y}$(engine_name "$oth") can't run n8n yet${N} ($ENGINE_WHY), so n8n stays down until that is fixed."; fi
+    echo "  Better: switch first with  n8n-manager set engine $oth  (n8n moves with no downtime beyond a restart)."
+    echo
+    echo "  Type REMOVE to stop n8n and uninstall $n (anything else cancels):"
+    local typed; read -r typed || true
+    [ "$typed" = REMOVE ] || { info "Nothing changed."; return 0; }
+    confirmed=true
+  fi
+  mapfile -t pkgs < <(engine_pkgs_installed "$e")
+  [ ${#pkgs[@]} -gt 0 ] || die "$n wasn't installed with this system's package manager (a download, snap or script?). Remove it the way you installed it."
+  is_tty || [ "$ASSUME_YES" = true ] || die "Run this in a terminal (or pass --yes) to uninstall $n."
+  [ ! -f "$CONFIG_FILE" ] || lock
+  local ncont nimg; ncont="$("$e" ps -aq 2>/dev/null | wc -l)" || ncont="?"; nimg="$("$e" images -q 2>/dev/null | wc -l)" || nimg="?"
+  echo
+  table "Uninstall $n" \
+    "$(cells 'Removed' 'Kept')" \
+    "$(cells "packages: ${pkgs[*]}" "n8n's data, backups and settings (they live in your n8n folder)")" \
+    "$(cells "the $n service" "the other software, if installed")" \
+    "$(cells '' "containers ($ncont) and images ($nimg) stored by $n, unless you also choose to delete them")"
+  echo
+  [ "$confirmed" = true ] || ask "Uninstall $n?" || { info "Nothing changed."; return 0; }
+  local purge=false
+  if is_tty && [ "$ASSUME_YES" != true ] && { [ "${ncont:-0}" != 0 ] || [ "${nimg:-0}" != 0 ]; }; then
+    echo
+    warn "$n still stores $ncont container(s) and $nimg image(s). Deleting them frees disk space but cannot be undone."
+    echo "  Type DELETE to delete them too (anything else keeps them):"
+    local a; read -r a || true
+    [ "$a" != DELETE ] || purge=true
+  fi
+  if [ ${#uses[@]} -gt 0 ]; then
+    [ ! -f "$CONFIG_FILE" ] || exec 9>&-   # n8n-manager removes the containers itself, and takes the lock to do it
+    local u2 nm2 fo2
+    for u2 in "${uses[@]}"; do
+      nm2="${u2%%|*}"; fo2="${u2#*|}"
+      [ -x "$fo2/n8n-manager" ] || die "Can't find n8n-manager in $(tildify "$fo2") to stop n8n there. Nothing was changed."
+      step "Stopping n8n ($nm2) in $(tildify "$fo2") and removing its container"
+      # the container's own name is passed on explicitly, so no other n8n can be hit by mistake
+      ( env -u N8N_MANAGER_FRESH -u N8N_MANAGER_WIZ_RESUME -u N8N_MANAGER_ADOPT -u N8N_MANAGER_NEW_NAME -u N8N_MANAGER_BANNER_SHOWN \
+          -u N8N_MANAGER_SEPARATE N8N_MANAGER_CONTAINER="$nm2" N8N_MANAGER_DELEGATED=1 "$fo2/n8n-manager" remove --yes </dev/null ) \
+        || die "Couldn't remove n8n's container in $(tildify "$fo2"). Nothing else was changed."
+    done
+  fi
+  if [ "$purge" = true ] && [ "$e" = podman ]; then step "Deleting everything Podman stored"; podman system reset --force || warn "Couldn't clear Podman's storage."; fi
+  if [ "$e" = docker ] && command -v systemctl >/dev/null 2>&1; then
+    step "Stopping the Docker service"; sudo systemctl disable --now docker.socket docker.service >/dev/null 2>&1 || true
+  fi
+  engine_pkg_cmd remove "${pkgs[@]}" || die "Can't remove $n on this system."
+  step "Removing $n"
+  "${ENGINE_CMD[@]}" || die "Removing $n failed. Nothing else was changed."
+  if [ "$purge" = true ] && [ "$e" = docker ]; then step "Deleting everything Docker stored"; sudo rm -rf /var/lib/docker /var/lib/containerd; fi
+  info "$n removed"
+  if [ "$e" = docker ] && getent group docker | grep -qE "[:,]${USER}(,|$)"; then
+    echo "  ${D}Your user is still in the 'docker' group; remove it if you like: sudo gpasswd -d $USER docker${N}"
+  fi
+  if ! engine_installed podman && ! engine_installed docker; then
+    echo "  ${Y}!${N} No container software is installed now. n8n-manager engine install  (or  n8n-manager setup)  installs one."
+  fi
+}
+
+menu_engine() {
+  while true; do
+    cls; [ ! -f "$CONFIG_FILE" ] || menu_header; echo "${B}Container software${N}   ${D}Docker or Podman runs n8n. Install, update or remove them here.${N}"
+    engine_overview; echo
+    local -a K=() L=() DS=(); local e rc
+    for e in podman docker; do
+      if engine_installed "$e"; then
+        rc=0; engine_check "$e" || rc=$?
+        if [ "$rc" != 0 ]; then K+=("install:$e"); L+=("Fix $(engine_name "$e")"); DS+=("one-time setup so it can run n8n: $ENGINE_WHY"); fi
+        engine_update_info "$e" cached
+        K+=("update:$e" "uninstall:$e"); L+=("Update $(engine_name "$e")" "Uninstall $(engine_name "$e")")
+        if [ "$ENGINE_AVAIL" = yes ]; then DS+=("${Y}${ENGINE_NEWVER:-a newer version} is available${N} — checks again, then asks")
+        else DS+=("check for a newer version, then update"); fi
+        DS+=("remove it (if n8n runs on it, asks you to confirm)")
+      else
+        K+=("install:$e"); L+=("Install $(engine_name "$e")"); DS+=("from your package manager (asks for sudo)")
+      fi
+    done
+    K+=(back); L+=("Back"); DS+=("")
+    MENU_HEAD="Action|What it does" menu_select "${L[@]}" -- "${DS[@]}" || return 0
+    case "${K[$MENU_PICK]}" in
+      back) return 0 ;;
+      *) run engine "${K[$MENU_PICK]%%:*}" "${K[$MENU_PICK]##*:}" ;;
+    esac
+    menu_refresh
+  done
+}
+
+# Said before the sudo password prompt, so it is clear what is about to happen and why
+podman_range_explain() {
+  echo
+  echo "  ${B}One more step: a block of user IDs for Podman${N}"
+  echo "    ${B}What${N}  adds the range 100000–165535 for $USER to /etc/subuid and /etc/subgid"
+  echo "    ${B}Why${N}   Podman runs containers as you, without a root service. An image holds files owned by"
+  echo "          many different users, and Podman needs spare user IDs to unpack them. Without this block"
+  echo "          it cannot pull n8n's image, so n8n could not run."
+  echo "    ${B}Safe${N}  those IDs belong to no account on this machine and give you no extra rights"
+  echo "    ${B}sudo${N}  only root can edit those two files, so the next prompt asks for your sudo password"
+  echo "          (the command: sudo usermod --add-subuids 100000-165535 --add-subgids 100000-165535 $USER)"
+  echo
+}
+
 podman_prepare() {
   (( EUID != 0 )) || return 0
   grep -q "^${USER}:" /etc/subuid 2>/dev/null && return 0
   warn "Podman needs a range of user IDs for your account (/etc/subuid has none for $USER)."
+  podman_range_explain
   if ask_yes "Add it now (sudo usermod --add-subuids/--add-subgids)?"; then
     sudo usermod --add-subuids 100000-165535 --add-subgids 100000-165535 "$USER" \
       && { podman system migrate >/dev/null 2>&1 || true; } || warn "Couldn't add the ID range — Podman may fail to pull n8n."
@@ -4923,7 +5333,7 @@ run_in_home() {   # run_in_home FOLDER ARGS…
 # A command typed in a folder that doesn't manage an n8n: use the n8n that is already installed.
 delegate_to_home() {
   [ ! -f "$CONFIG_FILE" ] && [ -z "${N8N_MANAGER_DELEGATED:-}" ] || return 0
-  case "$1" in help|commands|completion|setup|organize|relocate|menu|__backups|__env_names) return 0 ;; esac
+  case "$1" in help|commands|completion|engine|setup|organize|relocate|menu|__backups|__env_names) return 0 ;; esac
   local -a hs=(); local line; while IFS= read -r line; do hs+=("$line"); done < <(other_homes)
   [ ${#hs[@]} -gt 0 ] || return 0
   local pick=0 c h
@@ -5019,6 +5429,17 @@ start_menu() {
   done <<< "$EXISTING"
   if [ ${#K[@]} -gt 0 ]; then K+=(new); H+=(""); L+=("Install a separate n8n"); DS+=("a second n8n: own name, data, port")
   else K+=(new); H+=(""); L+=("Install n8n"); DS+=("guided setup: choose Podman or Docker, settings, then install"); fi
+  local sw="" e2 rc2
+  for e2 in podman docker; do
+    rc2=0; engine_check "$e2" || rc2=$?
+    ENGINE_AVAIL=""; [ "$rc2" = 1 ] || engine_update_info "$e2" cached
+    case "$rc2" in
+      1) sw+="${sw:+ · }install $(engine_name "$e2")" ;;
+      0) if [ "$ENGINE_AVAIL" = yes ]; then sw+="${sw:+ · }${Y}update available${N} for $(engine_name "$e2")"; else sw+="${sw:+ · }update or remove $(engine_name "$e2")"; fi ;;
+      *) sw+="${sw:+ · }fix, update or remove $(engine_name "$e2")" ;;
+    esac
+  done
+  K+=(software); H+=(""); L+=("Container software"); DS+=("$sw")
   K+=(quit); H+=(""); L+=("Quit"); DS+=("close this; n8n keeps running")
   echo "  ${B}What would you like to do?${N}"
   while true; do
@@ -5037,6 +5458,7 @@ start_menu() {
             run_in_home "${H[$MENU_PICK]}" set engine "$other" ;;
     open) # the other folder must not inherit "this machine is fresh" from this run
           run_in_home "${H[$MENU_PICK]}" ;;
+    software) menu_engine; exec "$SCRIPT_PATH" ${ORIG_ARGS[@]+"${ORIG_ARGS[@]}"} ;;   # back to this screen, redrawn
     adopt) export N8N_MANAGER_BANNER_SHOWN=1; return 0 ;;
     new) export N8N_MANAGER_BANNER_SHOWN=1; [ -z "$EXISTING" ] || export N8N_MANAGER_SEPARATE=1; return 0 ;;
     *) return 1 ;;
@@ -5082,7 +5504,11 @@ setup_wizard() {
   if $interactive; then
     setup_choose_settings
     setup_summary
-    ask_yes "Install and start n8n with these settings? (n = cancel)" || { info "Nothing installed. Run ./n8n-manager setup whenever you're ready."; return 1; }
+    if [ "$DOCKER_NO_ACCESS" = true ]; then
+      ask_yes "Save these settings? (n8n won't start yet — Docker needs permission first; n = cancel)" || { info "Nothing saved. Run ./n8n-manager setup whenever you're ready."; return 1; }
+    else
+      ask_yes "Install and start n8n with these settings? (n = cancel)" || { info "Nothing installed. Run ./n8n-manager setup whenever you're ready."; return 1; }
+    fi
   fi
   WIZ_DONE=1   # confirmed (or given as flags): from here on the settings are kept even if something fails
   setup_apply
@@ -5144,13 +5570,14 @@ main() {
   load_config
   apply_paths
   [[ "$CFG_PROTOCOL" != https ]] || need_tools openssl
-  case "$cmd" in help|commands|completion|__backups|__env_names) ;; *) register_home ;; esac
+  case "$cmd" in help|commands|completion|engine|__backups|__env_names) ;; *) register_home ;; esac
   delegate_to_home "$cmd"
   audit_begin "$cmd" "$@"
   case "$cmd" in
     help|-h|--help) cmd_help "$@"; return 0 ;;
     commands) cmd_help all; return 0 ;;
     completion) cmd_completion "$@"; return 0 ;;
+    engine) cmd_engine "$@"; return 0 ;;
     __backups) list_backups; return 0 ;;   # used by tab completion
     __env_names) { env_names; if [ "${1:-}" != unset ]; then local c; for c in "${ENV_CATALOG[@]}"; do echo "${c%%|*}"; done
                      f="$(ls "$STATE_DIR"/env-catalog-*.tsv 2>/dev/null | head -1)"; [ -z "$f" ] || cut -f1 "$f"; fi; } | sort -u; return 0 ;;

@@ -20,6 +20,7 @@ n8n-manager completion install   # Tab completion (bash/zsh)
 - **An existing n8n comes first.** Setup finds an n8n that is already installed (any name, Docker
   or Podman) and offers to *adopt* it — same data, version, port and container network, with a
   backup first — before anything new is installed.
+- **Docker and Podman are managed too.** `n8n-manager engine` shows both; `engine install`, `engine update` and `engine uninstall` look after the software itself (n8n's data is never touched, and removing the software n8n runs on needs you to type `REMOVE`).
 - **You choose the engine.** One engine found: a yes/no question. Several (or you refuse it): a list
   showing which are ready, which need a fix and which would be installed. An engine that can't run
   containers on this machine is refused, with the reason and the fix.

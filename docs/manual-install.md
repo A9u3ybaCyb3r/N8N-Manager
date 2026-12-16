@@ -13,7 +13,7 @@ logic. Copy one command, run it, check the result, go to the next.
 | § | What | Script command it replaces |
 |---|---|---|
 | 1 | Check what's installed and whether it can run | setup step 1 |
-| 2 | Install Docker or Podman, set permissions | setup, `set engine` |
+| 2 | Install, update or uninstall Docker or Podman, set permissions | setup, `set engine`, `engine …` |
 | 3 | Make the folders | setup step 2 |
 | 4 | Start n8n (the full command) | `start` |
 | 5 | Who can open n8n, ports below 1024 | `access`, `set port` |
@@ -60,6 +60,11 @@ podman --version                 # 4.3 or newer
 grep "^$USER:" /etc/subuid /etc/subgid    # both must print a line. No line = see below
 podman info                      # prints info = works
 ```
+
+**Why Podman needs the range:** it runs containers as you, with no root service. An image holds files owned by many
+different users, and Podman needs spare user IDs (a block of 65 536) to unpack them; `/etc/subuid` and `/etc/subgid`
+are where the system hands a block to each user. The IDs belong to no account on the machine and give you no extra
+rights. Only root can edit those files, hence `sudo`. Without the block Podman can't pull n8n's image.
 
 No line in `/etc/subuid` (typical error: *"cannot find UID/GID for user"*):
 
@@ -113,6 +118,55 @@ sudo systemctl enable --now docker
 sudo usermod -aG docker $USER
 newgrp docker                    # applies it to this terminal; or log out and in
 docker info
+```
+
+If you skip this, put `sudo` in front of every `docker …` command in this guide. (The script's own commands need the group, because they run `docker` as you.) Podman needs no group.
+
+### Update Docker or Podman
+
+First check whether there is a newer version (no sudo; apt shows what the last `apt-get update` knows):
+
+```bash
+apt-cache policy podman docker.io                 # Debian, Ubuntu, Kali, Parrot — compare Installed and Candidate
+dnf check-update podman docker-ce                 # Fedora, RHEL, Rocky, Alma — lists a line only if there is an update
+zypper list-updates | grep -E 'podman|docker'     # openSUSE
+pacman -Qu podman docker                          # Arch
+```
+
+n8n's data is in `~/n8n-home`, not in the engine, so updating the engine never touches it. Stop n8n first
+(`docker stop -t 30 n8n`, Podman: `podman stop -t 30 n8n`) and start it again afterwards.
+
+```bash
+sudo apt-get update && sudo apt-get install -y --only-upgrade podman                                    # Debian, Ubuntu, Kali, Parrot — Podman
+sudo apt-get update && sudo apt-get install -y --only-upgrade docker.io                                 # … Docker from the distro (Docker's own repo: docker-ce docker-ce-cli containerd.io)
+sudo dnf upgrade -y podman                                                                              # Fedora, RHEL, Rocky, Alma — Podman
+sudo dnf upgrade -y docker-ce docker-ce-cli containerd.io                                               # … Docker
+sudo zypper --non-interactive update podman                                                             # openSUSE (Docker: docker)
+sudo pacman -S --noconfirm podman                                                                       # Arch (Docker: docker)
+docker --version                                                                                        # what you have now (podman --version)
+docker start n8n                                                                                        # start n8n again
+```
+
+### Uninstall Docker or Podman
+
+Do this **only when no n8n runs on it** (move it first, §20), or stop and remove that n8n container first (`docker stop -t 30 n8n && docker rm n8n`). Your n8n folder is not touched.
+
+```bash
+sudo apt-get remove -y podman                                                                           # Debian, Ubuntu, Kali, Parrot — Podman
+sudo systemctl disable --now docker.socket docker.service                                               # Docker: stop the service first
+sudo apt-get remove -y docker.io                                                                        # … then the packages (docker-ce docker-ce-cli containerd.io for Docker's own repo)
+sudo dnf remove -y podman                                                                               # Fedora, RHEL, Rocky, Alma (Docker: docker-ce docker-ce-cli containerd.io)
+sudo zypper --non-interactive remove podman                                                             # openSUSE (Docker: docker)
+sudo pacman -Rs --noconfirm podman                                                                      # Arch (Docker: docker)
+```
+
+Containers, images and volumes the software stored stay on disk. To delete them **too** (cannot be undone — check
+`docker ps -a` and `docker images` first):
+
+```bash
+podman system reset --force                                  # Podman: run this BEFORE removing the package
+sudo rm -rf /var/lib/docker /var/lib/containerd              # Docker: run this AFTER removing the packages
+sudo gpasswd -d $USER docker                                 # optional: leave the docker group
 ```
 
 ---
@@ -601,6 +655,12 @@ curl -fsS -H 'Content-Type: application/json' -d '{"content":"**n8n: disk almost
 curl -fsS -H 'Content-Type: application/json' -d '{"text":"n8n: disk almost full — 8% free"}' "https://hooks.slack.com/services/…"
 ```
 
+**A newer Docker or Podman** (one more cron line, hourly; apt only knows what the last `apt-get update` fetched, which Debian-family systems do by themselves daily):
+
+```
+0 * * * * apt-cache policy docker.io podman | awk '/Installed:/{i=$2} /Candidate:/{if ($2 != i) print "engine update available:", $2}' | logger -t n8n
+```
+
 **Certificate expiring** (prints a line when under 30 days remain):
 
 ```bash
@@ -856,6 +916,7 @@ folder was never deleted.
 | `license` | §18 |
 | `uninstall` / `remove` / `reset` | §19 |
 | `set engine` | §20 |
+| `engine install` / `engine update` / `engine uninstall` | §2 |
 
 > **What the script adds on top:** it makes the checks before changing anything, refuses values that can't work
 > (a missing network, a taken port, an engine that can't run), recreates the container only when a setting changed,

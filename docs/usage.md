@@ -118,6 +118,7 @@ manages the n8n ("→ this folder doesn't manage an n8n; using the one in …").
 | `move [folder]` | Move n8n's data to another folder or drive (`--backups` moves backups too) |
 | `remove` | Remove the n8n container — your data is kept |
 | `reset` | Delete **all** n8n data (makes a final backup first; you must type `DELETE`) |
+| `engine` | Docker and Podman themselves: versions and state · `engine install [docker\|podman]` · `engine update [docker\|podman]` · `engine uninstall [docker\|podman]` (see §10 "Podman or Docker") |
 | `uninstall` | Remove the container, timers and shortcut; asks about images; deleting the folder needs `DELETE` (final backup to your home folder first) |
 
 ### Settings and options
@@ -149,7 +150,7 @@ disk (red when the disk is almost full).
 | **Network & encryption** | Only this machine · Everyone on my network (LAN) · One network address; HTTP / HTTPS; port; public address; network report. A ✔ marks what is set now |
 | **Data & backups** | Back up now · Backups & restore (pick one from a list) · Automatic backups (daily / weekly / off / time) · Storage & free up space · Move data to another drive |
 | **Settings** | Change a setting (help card, choice lists, checked values) · Show all settings · n8n variables · Versions & update · Production profile (asks first) |
-| **Setup & maintenance** | Guided setup again · HTTPS certificate · Move n8n-manager's folder · All commands · Uninstall · Delete all n8n data (each asks first) |
+| **Setup & maintenance** | Guided setup again · Container software (install, update, uninstall Docker or Podman) · HTTPS certificate · Move n8n-manager's folder · All commands · Uninstall · Delete all n8n data (each asks first) |
 | **How this works** | A short guide in plain English |
 
 Nothing changes until you confirm an action; anything that deletes data says so and asks first.
@@ -599,6 +600,23 @@ which setup offers to run), Podman older than 4.3, Docker's service not running,
 permission for your user (add yourself to the `docker` group). If the engine you name isn't installed, the script offers to install it (`apt`, `dnf`, `zypper` or `pacman`; asks for sudo). After installing Docker, log out and back in once so your user can use it.
 Some distros ship a `docker` command that is really Podman; the script detects that and treats it as Podman.
 
+**Look after the software itself: `n8n-manager engine`** (menu: Setup & maintenance › Container software)
+
+| Command | What it does |
+|---|---|
+| `engine` | Table with Podman and Docker: version, whether it can run n8n, **whether a newer version exists**, and which n8n runs on it |
+| `engine install [docker\|podman]` | Installs it with your package manager (asks for sudo) and offers the fixes it needs (Docker group, Podman ID range). It does **not** change which software your n8n uses — that is `set engine` |
+| `engine update [docker\|podman]` | **First checks, without sudo, whether a newer version exists** and shows installed → available. Only if there is one does it ask; then it refreshes the package list, stops n8n (only if it runs on that software), updates, and starts n8n again. If the check says you are up to date (apt: as of the last package-list refresh, with its age shown) it offers a refresh and re-checks |
+| `engine uninstall [docker\|podman]` | Removes its packages. If an n8n runs on it, you are told what will happen and must type `REMOVE`: n8n is stopped and its container removed (its data, backups and settings stay); `set engine` first avoids the downtime. `--yes` alone is refused in that case. Containers and images that the software stored are kept unless you type `DELETE` |
+
+**Running Docker without `sudo`:** after installing Docker, `engine install docker` (and setup) offers to add you to the `docker` group (it explains that this group is root-equivalent) and activates it in the same terminal, so you don't have to log out. If you decline, it says that every docker command then needs `sudo` and n8n-manager can't run n8n on Docker for you; run `engine install docker` again any time to be asked again. Podman needs no group — it runs as your user — only a block of user IDs in `/etc/subuid` (without it Podman cannot unpack images, so n8n could not run). The install adds it automatically with sudo and says so; no question is asked.
+
+The hourly `check` also looks for a newer version of the software n8n runs on and sends one reminder per version (desktop, journal, `alert-url`). The start screen and the Container software menu show "update available" too.
+
+`engine` is also on the start screen (the one you get when n8n is already installed) and in Setup & maintenance › Container software: **Install** a missing one, **Fix** one that is installed but can't run n8n yet, **Update**, **Uninstall**.
+
+All three work from any folder, ask before changing anything, and need a terminal or `--yes` (`--yes` never deletes the stored containers and images). Only software installed with the system's package manager can be updated or removed this way; if you installed it another way, use that way.
+
 | | Podman (recommended) | Docker |
 |---|---|---|
 | Runs as | **your user** (rootless) — no root daemon | a root daemon (`dockerd`) |
@@ -946,7 +964,7 @@ This instance (2026-12-12): no key activated — plain Community Edition, nothin
 | Typos | `n8n-manager stauts` → *Did you mean: start status?* |
 | Interrupted? | If a backup, restore, move, clean or update is stopped midway (terminal closed, Ctrl+C, kill, error), n8n is started again and half-written files are removed. Recorded in `history` as *interrupted* / *failed* |
 | Errors | An unexpected error names the function and line, and the exact `--debug` command to see more |
-| Tests | `tests/smoke.sh` (82 checks with `SMOKE_ENGINE=docker`, ~3 min; Podman is the default engine) or `tests/smoke.sh --quick` (15 checks, seconds). Uses its own container, port 5695, folder and timers — safe next to your n8n |
+| Tests | `tests/smoke.sh` (97 checks with `SMOKE_ENGINE=docker`, ~3 min; Podman is the default engine) or `tests/smoke.sh --quick` (15 checks, seconds). Uses its own container, port 5695, folder and timers — safe next to your n8n |
 
 ---
 
@@ -969,7 +987,7 @@ with bash ≥ 4.4 and run `./n8n-manager`. On first run it:
 
 Checked on 2026-12-12 in fresh containers of Fedora 45, Ubuntu 24.04, Arch and
 openSUSE Tumbleweed: `--version`, `help`, missing-tool detection and package names.
-Full runs (start, HTTPS, backups, the 82 tests) were done on this Parrot/Kali machine; on
+Full runs (start, HTTPS, backups, the 97 tests) were done on this Parrot/Kali machine; on
 another distro, run `tests/smoke.sh` once to confirm.
 
 | Needs | Why |
