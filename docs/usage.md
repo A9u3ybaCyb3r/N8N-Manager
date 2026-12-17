@@ -600,6 +600,14 @@ which setup offers to run), Podman older than 4.3, Docker's service not running,
 permission for your user (add yourself to the `docker` group). If the engine you name isn't installed, the script offers to install it (`apt`, `dnf`, `zypper` or `pacman`; asks for sudo). After installing Docker, log out and back in once so your user can use it.
 Some distros ship a `docker` command that is really Podman; the script detects that and treats it as Podman.
 
+**Which address is shown.** Only this machine: the machine's name (e.g. `https://SithStalker`) and, on a second line, `https://localhost` — both work here. Open to the network: only the name. The port appears only when it isn't the standard one.
+
+**HTTPS and the port.** An address has no port only when it uses the standard one: 443 for HTTPS, 80 for HTTP. Setup asks about encryption first, then offers 443 as the port when you chose HTTPS (if nothing else uses it); `set protocol https` offers the same move. Any other port stays possible, and then the address shows it, e.g. `https://host:8443`.
+
+**Where n8n runs.** The n8n card on the start screen has a *Runs on* row. `n8n-manager engine`, the *Switch* guide and the setup engine list show, for each engine, which n8n is on it (name, port, state — managed by n8n-manager or not) or `none`, so you can decide with the facts in front of you.
+
+**When both are installed.** Setup step 1 shows, for each, whether it can really run n8n here. The list starts on the first one that works. An n8n that already exists is kept on the engine it runs on (adopting never moves it). A new install is never given an engine silently: you see a recommendation with its reason (both work → Podman; only one works → that one; n8n already runs on one that works → keep it) and you choose; without a terminal it refuses and names `--engine=podman|docker`. To move an n8n that runs on one engine to the other, pick *Switch to …* on the start screen: it shows both engines side by side, recommends one, and offers *Switch*, *Fix (or install) the other one, then switch*, or *Stay* — nothing changes until you confirm. An n8n that isn't managed by n8n-manager yet is never replaced: setup offers to adopt it or to set up a separate one, and a plain `start` refuses with the reason.
+
 **Look after the software itself: `n8n-manager engine`** (menu: Setup & maintenance › Container software)
 
 | Command | What it does |
@@ -964,7 +972,7 @@ This instance (2026-12-12): no key activated — plain Community Edition, nothin
 | Typos | `n8n-manager stauts` → *Did you mean: start status?* |
 | Interrupted? | If a backup, restore, move, clean or update is stopped midway (terminal closed, Ctrl+C, kill, error), n8n is started again and half-written files are removed. Recorded in `history` as *interrupted* / *failed* |
 | Errors | An unexpected error names the function and line, and the exact `--debug` command to see more |
-| Tests | `tests/smoke.sh` (97 checks with `SMOKE_ENGINE=docker`, ~3 min; Podman is the default engine) or `tests/smoke.sh --quick` (15 checks, seconds). Uses its own container, port 5695, folder and timers — safe next to your n8n |
+| Tests | `tests/smoke.sh` (102 checks with `SMOKE_ENGINE=docker`, ~3 min; Podman is the default engine) or `tests/smoke.sh --quick` (15 checks, seconds). Uses its own container, port 5695, folder and timers — safe next to your n8n |
 
 ---
 
@@ -987,7 +995,7 @@ with bash ≥ 4.4 and run `./n8n-manager`. On first run it:
 
 Checked on 2026-12-12 in fresh containers of Fedora 45, Ubuntu 24.04, Arch and
 openSUSE Tumbleweed: `--version`, `help`, missing-tool detection and package names.
-Full runs (start, HTTPS, backups, the 97 tests) were done on this Parrot/Kali machine; on
+Full runs (start, HTTPS, backups, the 102 tests) were done on this Parrot/Kali machine; on
 another distro, run `tests/smoke.sh` once to confirm.
 
 | Needs | Why |

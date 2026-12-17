@@ -75,6 +75,16 @@ has "engine shows whether an update exists" "Update"
 check "engine bad action refused" 1 "$M" engine frobnicate
 check "engine bad software refused" 1 "$M" engine uninstall foo
 check "engine update needs a terminal or --yes" 1 "$M" engine update "$ENG" </dev/null; has "engine update says why" "terminal"
+# With both engines installed and nothing saying which one, setup must ask (or refuse with a recommendation), never guess
+if command -v podman >/dev/null && command -v docker >/dev/null; then
+  mkdir -p "$T/both"; cp "$SRC" "$T/both/n8n-manager"
+  check "both engines, no choice given: refuses instead of guessing" 1 env N8N_MANAGER_HOMES_FILE="$T/both/homes" N8N_MANAGER_CONTAINER=n8n-smoke-both "$T/both/n8n-manager" setup --access=local --port=5697 --protocol=http --backup-schedule=off --yes
+  has "refusal gives a recommendation" "Recommended:"; has "refusal changes nothing" "Nothing was changed"
+fi
+# A setup run exports a "fresh folder" marker to the `set` commands it runs; they must not mistake it for their own
+# cancelled first setup and delete the settings file they just wrote (settings chosen in the wizard were lost that way).
+check "set keeps its settings when a wizard marker is inherited" 0 env WIZ_FRESH_CONFIG=1 "$M" set backup-time 04:00 --yes
+grep -q '^BACKUP_TIME=04:00' "$T/nm/config/n8n-manager.env" 2>/dev/null && ok "the setting was saved and the file kept" || bad "settings file was deleted or not written"
 
 if [[ "$QUICK" == true ]]; then
   echo; echo "Passed $PASS, failed $FAIL"; (( FAIL == 0 )); exit
@@ -84,7 +94,7 @@ echo "Running n8n (version $VER, container n8n-smoke, port 5695)"
 check "start" 0 "$M" start; has "start reports running" "is running"
 check "status" 0 "$M" status; has "status shows exposure" "not exposed"
 check "engine uninstall refused while n8n runs on it" 1 "$M" engine uninstall "$ENG" --yes; has "refusal names the n8n" "runs on"; has "refusal changes nothing" "Nothing was changed"
-check "engine still installed afterwards" 0 "$M" engine; has "engine lists the one n8n uses" "n8n-smoke"
+check "engine still installed afterwards" 0 "$M" engine; has "engine lists the one n8n uses" "n8n-smoke"; has "engine says which port and state" ":5695 (running)"
 c=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:5695/healthz); [[ "$c" == 200 ]] && ok "n8n answers (healthz 200)" || bad "n8n answers (healthz $c)"
 if [[ "$ENG" == podman ]]; then   # systemd scope placement is Podman-specific
 cg="$(sed 's|.*/||' "/proc/$("$ENG" inspect n8n-smoke --format '{{.State.ConmonPid}}')/cgroup" 2>/dev/null)"

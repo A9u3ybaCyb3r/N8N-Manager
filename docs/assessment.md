@@ -90,7 +90,7 @@ Script: ~3,650 lines of bash, 220 functions. Checked by hand plus targeted searc
 | C6 | No trace mode, no per-command `--help`, no typo help | Ease of use | `--debug`, `--help`, "Did you mean" |
 | C7 | No record of who changed what | Audit / accountability | `history` (secrets masked) |
 | C8 | Same IP-listing pipeline copied 6 times; `seq` loops | Maintainability | One helper; `for ((…))` |
-| C9 | No automated tests — most bugs this week were found by hand | Regressions | `tests/smoke.sh`: 61 checks, ~2 min, safe next to live (97 checks at 3.9.0) |
+| C9 | No automated tests — most bugs this week were found by hand | Regressions | `tests/smoke.sh`: 61 checks, ~2 min, safe next to live (102 checks at 3.9.0) |
 
 ### Still open (recommendations)
 
@@ -122,6 +122,9 @@ everything that installs or removes software.
 | B6 | `engine uninstall` stopped another n8n by a name that fell back to the default and hit a different container | The container name of each install is passed explicitly |
 | B7 | The last setup question said "Install and start" when nothing could start (Docker group declined) | Reads "Save these settings?" |
 | B8 | An unquoted search word in the menu's variable search | Quoted |
+| B9 | **On a fresh folder the settings chosen in the wizard (port, access, HTTPS, backups) were silently lost**: the wizard's "delete my half-made config if cancelled" marker leaked into the `set` commands it ran, and each deleted the file it had just written | The marker now holds the wizard's own process id and only that process acts on it; smoke tests cover it |
+| B10 | Setup step 1 ticked any installed engine (`✔ Podman 5.8.6`) even when it could not run n8n | Shows `ready` or `installed, but can't run n8n yet: reason`; the engine list starts on one that works |
+| B11 | `engine uninstall` only warned about n8n installs n8n-manager manages | Also lists and cleanly stops n8n containers it doesn't manage yet |
 
 ### Still missing for production (in order)
 

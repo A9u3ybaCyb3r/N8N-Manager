@@ -2677,7 +2677,7 @@ cmd_set() {
     echo
     echo "  An address without a port, like ${B}https://$h${N}, always means port 443."
     echo "  n8n is on port $CFG_PORT, so with HTTPS its address would be ${B}https://$h:$CFG_PORT${N}."
-    if ask "Move n8n to port 443 so the address is https://$h?"; then
+    if ask_yes "Move n8n to port 443 so the address is https://$h?"; then
       if [ -n "$(ss -Hltn 'sport = :443' 2>/dev/null)" ]; then
         warn "Another program already uses port 443 — keeping port $CFG_PORT (address https://$h:$CFG_PORT)."
       elif low_port_blocked 443 && ! allow_low_port 443; then
@@ -5141,22 +5141,24 @@ setup_choose_settings() {
       "safest: open it at http://localhost" "for a laptop or phone (use HTTPS too)"
     if [ "$PICKED_IDX" = 0 ]; then WIZ[access]=local; else WIZ[access]=lan; fi
   fi
+  if [ -z "${WIZ[protocol]:-}" ]; then
+    wiz_menu "Should the connection be encrypted (HTTPS)?" "Choice|What it means" \
+      "No — plain HTTP" "Yes — HTTPS" -- \
+      "fine if only this machine connects" "certificate made for you; browser warns once"
+    if [ "$PICKED_IDX" = 0 ]; then WIZ[protocol]=http; else WIZ[protocol]=https; fi
+  fi
   if [ -z "${WIZ[port]:-}" ]; then
     echo; echo "  ${B}Which port should n8n use?${N}  ${D}the number at the end of its address, like :5678${N}"
+    [ "${WIZ[protocol]:-$CFG_PROTOCOL}" != https ] || echo "  ${D}With HTTPS, 443 is the standard port: the address then has no port at all (https://$(auto_hostname)).${N}"
     while true; do
       local dp; dp="$(next_free_port "$CFG_PORT")"
+      if [ "${WIZ[protocol]:-$CFG_PROTOCOL}" = https ] && [ -z "$(ss -Hltn 'sport = :443' 2>/dev/null)" ]; then dp=443; fi
       wread v "  Port [${dp}]  (q = cancel): "
       v="${v:-$dp}"
       if ! valid PORT "$v"; then echo "    Use a whole number from 1 to 65535, for example 5678."; continue; fi
       if [ "$v" != "$CFG_PORT" ] && [ -n "$(ss -Hltn "sport = :$v" 2>/dev/null)" ]; then echo "    Port $v is already in use — pick another."; continue; fi
       WIZ[port]="$v"; break
     done
-  fi
-  if [ -z "${WIZ[protocol]:-}" ]; then
-    wiz_menu "Should the connection be encrypted (HTTPS)?" "Choice|What it means" \
-      "No — plain HTTP" "Yes — HTTPS" -- \
-      "fine if only this machine connects" "certificate made for you; browser warns once"
-    if [ "$PICKED_IDX" = 0 ]; then WIZ[protocol]=http; else WIZ[protocol]=https; fi
   fi
   if [ -z "${WIZ[backup-schedule]:-}" ]; then
     wiz_menu "Back up n8n automatically?" "Choice|What it means" \
@@ -5415,33 +5417,44 @@ delegate_to_home() {
 
 # A short fact sheet for one n8n that is already installed
 n8n_fact_sheet() {   # n8n_fact_sheet ENGINE NAME STATE DATA [HOME]
-  local e="$1" name="$2" state="$3" data="$4" home="${5:-}" img ver size="" url="" port proto access="" lan="" status
+  local e="$1" name="$2" state="$3" data="$4" home="${5:-}" img ver size="" url="" url2="" probe="" port proto access="" lan="" status
   img="$("$e" container inspect --format '{{.Config.Image}}' "$name" 2>/dev/null || true)"; ver="${img##*:}"
   if [ -n "$home" ]; then
     port="$(sed -n 's/^PORT=//p' "$home/config/n8n-manager.env" 2>/dev/null | head -1)"
     proto="$(sed -n 's/^PROTOCOL=//p' "$home/config/n8n-manager.env" 2>/dev/null | head -1)"
     access="$(sed -n 's/^ACCESS=//p' "$home/config/n8n-manager.env" 2>/dev/null | head -1)"
-    url="${proto:-http}://localhost:${port:-5678}"
-    if [ -n "$access" ] && [ "$access" != local ]; then   # reachable from other computers too
+    # the same address rules as the manager itself: no port for 443 (https) / 80 (http); the machine's name first
+    local hn hip pr="${proto:-http}" pt="${port:-5678}" pp
+    hn="$(sed -n 's/^HOSTNAME=//p' "$home/config/n8n-manager.env" 2>/dev/null | head -1)"; hn="${hn:-$(auto_hostname)}"
+    hip="$(getent ahostsv4 "$hn" 2>/dev/null | awk 'NR==1{print $1}' || true)"
+    if { [ "$pr" = https ] && [ "$pt" = 443 ]; } || { [ "$pr" = http ] && [ "$pt" = 80 ]; }; then pp=""; else pp=":$pt"; fi
+    probe="$pr://localhost$pp"
+    if [ -z "$access" ] || [ "$access" = local ]; then
+      if [[ "$hip" == 127.* ]]; then url="$pr://$hn$pp"; url2="$pr://localhost$pp"   # both work on this machine: name both
+      else url="$pr://localhost$pp"; fi
+    elif [ -n "$hip" ]; then url="$pr://$hn$pp"                                      # on the network: only the name
+    else
       lan="$(ip -4 -o addr show scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -1)"
       [ "$access" = lan ] || lan="$access"
-      [ -z "$lan" ] || lan="${proto:-http}://$lan:${port:-5678}"
+      url="$pr://${lan:-localhost}$pp"
     fi
   else
     port="$("$e" port "$name" 2>/dev/null | head -1 | sed 's/.*://')"; url="${port:+http://localhost:$port}"
   fi
+  [ -n "$probe" ] || probe="$url"
   if [ -n "$data" ] && [ -d "$data" ]; then size="$(du -sh -- "$data" 2>/dev/null | cut -f1)"; fi
   # "running" from the engine is not enough: ask n8n itself whether it answers
   if [ "$state" = running ]; then
-    if [ -n "$url" ] && curl -sk -o /dev/null --max-time 3 "${url%/}/healthz"; then status="${G}● running${N} — ready to use"
+    if [ -n "$probe" ] && curl -sk -o /dev/null --max-time 3 "${probe%/}/healthz"; then status="${G}● running${N} — ready to use"
     else status="${Y}● running${N} — but not answering yet (still starting?)"; fi
   else status="${Y}● stopped${N} — start it from Manage n8n"; fi
   local -a rows=("$(cells 'What' 'Details')" "$(cells Status "$status")")
   if [ -n "$url" ]; then
-    if [ "$state" = running ]; then rows+=("$(cells 'Visit it at' "${B}$url${N}  ${D}open this in your browser${N}")")
-    else rows+=("$(cells 'Will be at' "$url")"); fi
+    if [ "$state" = running ]; then
+      rows+=("$(cells 'Visit it at' "${B}$url${N}  ${D}open this in your browser${N}")")
+      [ -z "$url2" ] || rows+=("$(cells '' "$url2  ${D}also works on this machine${N}")")
+    else rows+=("$(cells 'Will be at' "$url${url2:+  or  $url2}")"); fi
   fi
-  if [ -n "$lan" ] && [ "$state" = running ]; then rows+=("$(cells 'From other PCs' "$lan")"); fi
   local oe; [ "$e" = docker ] && oe=podman || oe=docker
   rows+=("$(cells 'Runs on' "$(engine_name "$e") $(engine_version "$e")$(engine_installed "$oe" && echo " — $(engine_name "$oe") is also installed, not used by this n8n")")")
   rows+=("$(cells Version "${ver:-unknown}")")
