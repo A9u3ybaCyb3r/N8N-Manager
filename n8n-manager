@@ -2677,15 +2677,12 @@ cmd_set() {
     echo
     echo "  An address without a port, like ${B}https://$h${N}, always means port 443."
     echo "  n8n is on port $CFG_PORT, so with HTTPS its address would be ${B}https://$h:$CFG_PORT${N}."
-    if ask_yes "Move n8n to port 443 so the address is https://$h?"; then
-      if [ -n "$(ss -Hltn 'sport = :443' 2>/dev/null)" ]; then
-        warn "Another program already uses port 443 — keeping port $CFG_PORT (address https://$h:$CFG_PORT)."
-      elif low_port_blocked 443 && ! allow_low_port 443; then
-        info "Keeping port $CFG_PORT — the address will be https://$h:$CFG_PORT"
-      else also_port=443; fi
-    else
-      info "Keeping port $CFG_PORT. For https://$h later: n8n-manager set port 443"
-    fi
+    # HTTPS means port 443: it is applied, not offered. Only something that really blocks it keeps the old port.
+    if [ -n "$(ss -Hltn 'sport = :443' 2>/dev/null)" ]; then
+      warn "Another program already uses port 443, so n8n stays on port $CFG_PORT (address https://$h:$CFG_PORT). Free port 443, then: n8n-manager set port 443"
+    elif low_port_blocked 443 && ! allow_low_port 443; then
+      warn "Port 443 needs a one-time permission that wasn't given, so n8n stays on port $CFG_PORT (address https://$h:$CFG_PORT). To finish: n8n-manager set port 443"
+    else also_port=443; info "HTTPS uses the standard port 443, so the address is https://$h (no port)."; fi
   fi
   if [ "$name" = PROTOCOL ] && [ "$val" = http ] && [ "$CFG_PORT" = 443 ]; then
     if ask "Port 443 is for HTTPS. Move n8n back to port 5678 (address http://${CFG_HOSTNAME:-$(auto_hostname)}:5678)?"; then also_port=5678; fi
@@ -5147,9 +5144,13 @@ setup_choose_settings() {
       "fine if only this machine connects" "certificate made for you; browser warns once"
     if [ "$PICKED_IDX" = 0 ]; then WIZ[protocol]=http; else WIZ[protocol]=https; fi
   fi
+  if [ -z "${WIZ[port]:-}" ] && [ "${WIZ[protocol]:-$CFG_PROTOCOL}" = https ] && [ -z "$(ss -Hltn 'sport = :443' 2>/dev/null)" ]; then
+    WIZ[port]=443   # HTTPS means the standard port, so there is nothing to ask; --port=N still overrides
+    echo; echo "  ${G}✔${N} HTTPS uses the standard port 443, so the address will be https://$(auto_hostname) (no port)."
+  fi
   if [ -z "${WIZ[port]:-}" ]; then
     echo; echo "  ${B}Which port should n8n use?${N}  ${D}the number at the end of its address, like :5678${N}"
-    [ "${WIZ[protocol]:-$CFG_PROTOCOL}" != https ] || echo "  ${D}With HTTPS, 443 is the standard port: the address then has no port at all (https://$(auto_hostname)).${N}"
+    [ "${WIZ[protocol]:-$CFG_PROTOCOL}" != https ] || echo "  ${Y}HTTPS normally uses port 443 (an address with no port), but another program is using 443 on this machine — pick another port.${N}"
     while true; do
       local dp; dp="$(next_free_port "$CFG_PORT")"
       if [ "${WIZ[protocol]:-$CFG_PROTOCOL}" = https ] && [ -z "$(ss -Hltn 'sport = :443' 2>/dev/null)" ]; then dp=443; fi

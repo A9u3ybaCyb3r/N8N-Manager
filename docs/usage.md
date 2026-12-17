@@ -602,7 +602,7 @@ Some distros ship a `docker` command that is really Podman; the script detects t
 
 **Which address is shown.** Only this machine: the machine's name (e.g. `https://SithStalker`) and, on a second line, `https://localhost` — both work here. Open to the network: only the name. The port appears only when it isn't the standard one.
 
-**HTTPS and the port.** An address has no port only when it uses the standard one: 443 for HTTPS, 80 for HTTP. Setup asks about encryption first, then offers 443 as the port when you chose HTTPS (if nothing else uses it); `set protocol https` offers the same move. Any other port stays possible, and then the address shows it, e.g. `https://host:8443`.
+**HTTPS and the port.** An address has no port only when it uses the standard one: 443 for HTTPS, 80 for HTTP. Choosing HTTPS sets port 443 for you: setup asks about encryption first and then doesn't ask for a port, and `set protocol https` moves n8n to 443 and says so. If another program already uses 443, n8n keeps its port, you get a warning, and `n8n-manager set port 443` finishes it once 443 is free. Any other port stays possible, and then the address shows it, e.g. `https://host:8443`.
 
 **Where n8n runs.** The n8n card on the start screen has a *Runs on* row. `n8n-manager engine`, the *Switch* guide and the setup engine list show, for each engine, which n8n is on it (name, port, state — managed by n8n-manager or not) or `none`, so you can decide with the facts in front of you.
 
